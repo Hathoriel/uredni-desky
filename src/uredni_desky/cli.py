@@ -39,8 +39,9 @@ def boards(refresh_dump: bool = typer.Option(False, help="Download the catalog d
 def harvest(
     concurrency: int = 16,
     board: list[str] = typer.Option(None, help="Only these board IDs."),
-    courts: bool = typer.Option(False, help="Also courts' and prosecutors' boards "
-                                            "(mostly personal data)."),
+    courts: bool = typer.Option(
+        False, help="Also courts' and prosecutors' boards (mostly personal data)."
+    ),
     verbose: bool = False,
 ):
     """Fetch every board's feed and sync notices (new, updated, removed)."""
@@ -55,9 +56,15 @@ def harvest(
         if verbose or status != "ok":
             typer.echo(f"[{done}] {status:12} {board_id} {counts or ''}")
 
-    totals = asyncio.run(run(store, concurrency=concurrency,
-                             only=set(board) if board else None, include_personal=courts,
-                             progress=progress))
+    totals = asyncio.run(
+        run(
+            store,
+            concurrency=concurrency,
+            only=set(board) if board else None,
+            include_personal=courts,
+            progress=progress,
+        )
+    )
     typer.echo(json.dumps(totals, ensure_ascii=False))
     typer.echo(json.dumps(store.stats(), ensure_ascii=False))
 
@@ -65,12 +72,16 @@ def harvest(
 @app.command()
 def documents(
     limit: int = typer.Option(None, help="Process at most this many pending documents."),
-    concurrency: int = 8,
-    ocr: bool = typer.Option(False, help="OCR scans right away (slow). By default scans are "
-                                         "only marked for the --ocr-pass."),
+    concurrency: int = 48,
+    per_host: int = typer.Option(3, help="Simultaneous downloads from one server."),
+    ocr: bool = typer.Option(
+        False,
+        help="OCR scans right away (slow). By default scans are only marked for the --ocr-pass.",
+    ),
     ocr_pass: bool = typer.Option(False, help="OCR the documents marked as scans."),
-    courts: bool = typer.Option(False, help="Also courts' and prosecutors' documents "
-                                            "(mostly personal data)."),
+    courts: bool = typer.Option(
+        False, help="Also courts' and prosecutors' documents (mostly personal data)."
+    ),
 ):
     """Download pending attachments of current notices and extract their text."""
     from .documents import process_documents
@@ -84,9 +95,18 @@ def documents(
         if done % 200 == 0:
             typer.echo(f"{done} documents...")
 
-    totals = asyncio.run(process_documents(store, limit=limit, concurrency=concurrency, ocr=ocr,
-                                           include_personal=courts, ocr_pass=ocr_pass,
-                                           progress=progress))
+    totals = asyncio.run(
+        process_documents(
+            store,
+            limit=limit,
+            concurrency=concurrency,
+            per_host=per_host,
+            ocr=ocr,
+            include_personal=courts,
+            ocr_pass=ocr_pass,
+            progress=progress,
+        )
+    )
     typer.echo(json.dumps(totals, ensure_ascii=False))
 
 
@@ -130,6 +150,27 @@ def search(
         typer.echo(f"#{h.notice_id} {h.posted} | {h.office} | {h.title}")
         if h.snippet:
             typer.echo(f"    {h.snippet[:200]}")
+
+
+@app.command()
+def evaluate(
+    queries: Path = typer.Option(Path("eval/queries.json")),
+    out: Path = typer.Option(None, help="Write the full report (with misses) here."),
+):
+    """Measure retrieval (recall@k, MRR) for hybrid, dense-only and lexical-only search."""
+    from .evaluation import evaluate as run
+    from .service import NoticeService
+
+    report = run(NoticeService(DATA), queries)
+    if out:
+        out.write_text(json.dumps(report, ensure_ascii=False, indent=1))
+    for mode, r in report["modes"].items():
+        typer.echo(
+            f"{mode:8} R@1 {r['recall@1']:.2f}  R@5 {r['recall@5']:.2f}  "
+            f"R@10 {r['recall@10']:.2f}  MRR {r['mrr']}  {r['ms_per_query']} ms/q"
+        )
+    if report["missing_targets"]:
+        typer.echo(f"targets no longer on their board: {len(report['missing_targets'])}")
 
 
 @app.command()

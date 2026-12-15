@@ -116,8 +116,10 @@ class Index:
         return cls(passages, vectors, embedder)
 
     def search(self, query: str, limit: int = 10, allowed: set[int] | None = None,
-               depth: int = 200) -> list[tuple[int, float, Passage]]:
-        """Ranked notices as (notice_id, score, best passage)."""
+               depth: int = 200, mode: str = "hybrid") -> list[tuple[int, float, Passage]]:
+        """Ranked notices as (notice_id, score, best passage).
+
+        mode: hybrid (default), dense or lexical; the last two are for evaluation."""
         mask = None
         if allowed is not None:
             mask = np.fromiter((p.notice_id in allowed for p in self.passages), dtype=bool,
@@ -135,10 +137,12 @@ class Index:
                        else {str(i) for i in np.flatnonzero(mask)})
         lexical = [int(i) for i, _ in self.bm25.search(query, depth, allowed_ids)]
         fused: dict[int, float] = defaultdict(float)
-        for rank, idx in enumerate(int(i) for i in dense if np.isfinite(sims[i])):
-            fused[idx] += 1 / (RRF_K + rank)
-        for rank, idx in enumerate(lexical):
-            fused[idx] += 1 / (RRF_K + rank)
+        if mode in ("hybrid", "dense"):
+            for rank, idx in enumerate(int(i) for i in dense if np.isfinite(sims[i])):
+                fused[idx] += 1 / (RRF_K + rank)
+        if mode in ("hybrid", "lexical"):
+            for rank, idx in enumerate(lexical):
+                fused[idx] += 1 / (RRF_K + rank)
         best: dict[int, tuple[float, Passage]] = {}
         for idx, score in sorted(fused.items(), key=lambda kv: -kv[1]):
             p = self.passages[idx]
