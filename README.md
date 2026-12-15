@@ -70,6 +70,18 @@ search and listings.
 
 ## Use
 
+Hosted (free, no key), streamable HTTP: `https://mcp.czech-open-data.workers.dev/uredni-desky/mcp`.
+It runs on Modal in the same container as [czech-data-agent](https://github.com/Hathoriel/czech-data-agent),
+sharing its embedding model; the data is a snapshot uploaded after the daily update
+(`uredni-desky update --publish`). The first call after a quiet spell wakes the container
+(~10 s); after that a search takes ~2 s.
+
+```json
+{"mcpServers": {"uredni-desky": {"type": "http", "url": "https://mcp.czech-open-data.workers.dev/uredni-desky/mcp"}}}
+```
+
+Locally:
+
 ```bash
 uv sync
 uv run uredni-desky boards     # list boards from the catalog dump (~200 MB download)
