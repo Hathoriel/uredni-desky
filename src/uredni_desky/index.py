@@ -1,9 +1,12 @@
 """Hybrid search index over current notices: Czech BM25 + dense embeddings, fused with RRF.
 
 Every notice becomes passages: a header passage (title, publisher, agendas, reference number,
-the start of its first document) and chunks of its documents' text. Search ranks passages,
-then folds them into notices, so a match deep inside a PDF still surfaces its notice with
-the matching snippet.
+the start of its first document) and chunks of its documents' text. BM25 covers all of them;
+only header passages get embeddings, because a 0.6B embedding model reads ~10 passages a
+second on a laptop and the full text of every attachment would take days. The header says
+what a notice is about, which is what meaning-based matching needs; exact words deep in a
+PDF (a parcel number, a street) are what BM25 is good at. Search ranks passages, then folds
+them into notices, so a match deep inside a PDF still surfaces its notice with its snippet.
 """
 
 from __future__ import annotations
@@ -79,16 +82,20 @@ def build_passages(store: Store, include_personal: bool = False) -> list[Passage
 
 
 class Index:
-    def __init__(self, passages: list[Passage], vectors: np.ndarray, embedder: Embedder) -> None:
+    def __init__(self, passages: list[Passage], vectors: np.ndarray, dense_rows: np.ndarray,
+                 embedder: Embedder) -> None:
         self.passages = passages
-        self.vectors = vectors
+        self.vectors = vectors  # one row per embedded passage
+        self.dense_rows = dense_rows  # passage index of each row
         self.embedder = embedder
         self.bm25 = BM25((str(i), p.text) for i, p in enumerate(passages))
 
     @classmethod
     def build(cls, store: Store, embedder: Embedder, path: Path, progress=None) -> Index:
         passages = build_passages(store)
-        texts = [p.text for p in passages]
+        dense_rows = np.asarray([i for i, p in enumerate(passages) if p.kind == "header"],
+                                dtype=np.int64)
+        texts = [passages[i].text for i in dense_rows]
         vectors = []
         step = 512
         for start in range(0, len(texts), step):
@@ -98,12 +105,14 @@ class Index:
         matrix = np.asarray(vectors, dtype=np.float32).reshape(len(texts), -1)
         path.mkdir(parents=True, exist_ok=True)
         np.save(path / "vectors.npy", matrix)
+        np.save(path / "dense_rows.npy", dense_rows)
         (path / "passages.jsonl").write_text(
             "\n".join(json.dumps(p.__dict__, ensure_ascii=False) for p in passages)
         )
         (path / "meta.json").write_text(json.dumps({"model": embedder.name,
-                                                    "passages": len(passages)}))
-        return cls(passages, matrix, embedder)
+                                                    "passages": len(passages),
+                                                    "embedded": len(dense_rows)}))
+        return cls(passages, matrix, dense_rows, embedder)
 
     @classmethod
     def load(cls, path: Path, embedder: Embedder) -> Index:
@@ -113,7 +122,7 @@ class Index:
         lines = (path / "passages.jsonl").read_text().splitlines()
         passages = [Passage(**json.loads(line)) for line in lines if line]
         vectors = np.load(path / "vectors.npy", mmap_mode="r")
-        return cls(passages, vectors, embedder)
+        return cls(passages, vectors, np.load(path / "dense_rows.npy"), embedder)
 
     def search(self, query: str, limit: int = 10, allowed: set[int] | None = None,
                depth: int = 200, mode: str = "hybrid") -> list[tuple[int, float, Passage]]:
@@ -126,22 +135,23 @@ class Index:
                                count=len(self.passages))
             if not mask.any():
                 return []
-        q = np.asarray(self.embedder.embed_query(query), dtype=np.float32)
-        sims = self.vectors @ q
-        if mask is not None:
-            sims = np.where(mask, sims, -np.inf)
-        top = min(depth, len(sims))
-        dense = np.argpartition(-sims, top - 1)[:top]
-        dense = dense[np.argsort(-sims[dense])]
+        dense: list[int] = []
+        if mode in ("hybrid", "dense") and len(self.dense_rows):
+            q = np.asarray(self.embedder.embed_query(query), dtype=np.float32)
+            sims = self.vectors @ q
+            if mask is not None:
+                sims = np.where(mask[self.dense_rows], sims, -np.inf)
+            top = min(depth, len(sims))
+            rows = np.argpartition(-sims, top - 1)[:top]
+            rows = rows[np.argsort(-sims[rows])]
+            dense = [int(self.dense_rows[r]) for r in rows if np.isfinite(sims[r])]
         allowed_ids = (None if mask is None
                        else {str(i) for i in np.flatnonzero(mask)})
-        lexical = [int(i) for i, _ in self.bm25.search(query, depth, allowed_ids)]
+        lexical = ([int(i) for i, _ in self.bm25.search(query, depth, allowed_ids)]
+                   if mode in ("hybrid", "lexical") else [])
         fused: dict[int, float] = defaultdict(float)
-        if mode in ("hybrid", "dense"):
-            for rank, idx in enumerate(int(i) for i in dense if np.isfinite(sims[i])):
-                fused[idx] += 1 / (RRF_K + rank)
-        if mode in ("hybrid", "lexical"):
-            for rank, idx in enumerate(lexical):
+        for ranking in (dense, lexical):
+            for rank, idx in enumerate(ranking):
                 fused[idx] += 1 / (RRF_K + rank)
         best: dict[int, tuple[float, Passage]] = {}
         for idx, score in sorted(fused.items(), key=lambda kv: -kv[1]):

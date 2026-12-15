@@ -122,3 +122,14 @@ def test_notice_detail_includes_document_text(service):
     hit = service.search("uzavírka")[0][0]
     detail = service.notice(hit.notice_id)
     assert detail.document_texts[0]["text"].startswith("Objízdná trasa")
+
+
+def test_only_headers_are_embedded_and_modes_differ(service):
+    index = service.index
+    kinds = {index.passages[i].kind for i in index.dense_rows}
+    assert kinds == {"header"}
+    assert len(index.vectors) == len(index.dense_rows) == 3
+    # a phrase found only past the header's lead text is reachable through BM25
+    lexical = index.search("Hrochův Týnec", mode="lexical")
+    assert lexical and lexical[0][2].kind in {"header", "chunk"}
+    assert all(p.kind == "header" for _, _, p in index.search("pozemek", mode="dense"))
