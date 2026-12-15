@@ -1,5 +1,7 @@
 # Úřední desky
 
+![Úřední desky: MCP server for Czech official notice boards](assets/social-card.png)
+
 Search and MCP server over the official notice boards (úřední desky) of Czech public offices:
 municipalities, regions, ministries and agencies that publish their board as open data
 under the OFN "Úřední desky" norm. Ask an AI assistant "what land is the town selling near
