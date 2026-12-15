@@ -64,14 +64,19 @@ def search_notices(
     radius_km: Radius = None,
     posted_after: Annotated[str | None, Field(
         description="Only notices posted on or after this date (YYYY-MM-DD).")] = None,
+    include_removed: Annotated[bool, Field(
+        description="Also notices already taken down (history kept since December 2026); "
+                    "those match on title, office and the start of their document.")] = False,
     limit: Annotated[int, Field(ge=1, le=30)] = 10,
 ) -> SearchResult:
-    """Find current notices on Czech official notice boards by meaning and by exact words.
+    """Find notices on Czech official notice boards by meaning and by exact words.
 
-    The snippet shows the passage that matched, which may come from an attached document.
+    Current notices by default. The snippet shows the passage that matched, which may come
+    from an attached document.
     """
     hits, pf = service().search(query, place=place, radius_km=radius_km,
-                                posted_after=posted_after, limit=limit)
+                                posted_after=posted_after, include_removed=include_removed,
+                                limit=limit)
     return SearchResult(place_filter=pf, notices=hits)
 
 

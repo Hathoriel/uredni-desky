@@ -126,9 +126,10 @@ def test_notice_detail_includes_document_text(service):
 
 def test_only_headers_are_embedded_and_modes_differ(service):
     index = service.index
-    kinds = {index.passages[i].kind for i in index.dense_rows}
+    kinds = {index.passage(int(i)).kind for i in index.dense_rows}
     assert kinds == {"header"}
     assert len(index.vectors) == len(index.dense_rows) == 3
+    assert index.vectors.dtype.name == "float16"
     # a phrase found only past the header's lead text is reachable through BM25
     lexical = index.search("Hrochův Týnec", mode="lexical")
     assert lexical and lexical[0][2].kind in {"header", "chunk"}
@@ -153,18 +154,37 @@ def test_update_lock_is_exclusive(tmp_path):
         pass
 
 
-def test_purge_drops_text_of_long_removed_notices(service):
+def test_old_removed_notices_are_archived_and_stay_searchable(service, tmp_path):
     from datetime import timedelta
 
-    from uredni_desky.update import purge_removed
+    from uredni_desky.update import archive_removed, build_index
 
     store = service.store
     with store.db:
         store.db.execute("UPDATE notices SET removed_at='2020-01-01T00:00:00+00:00'"
                          " WHERE title LIKE 'Uzavírka%'")
-    assert purge_removed(store, timedelta(days=30)) == 1
-    row = store.db.execute("SELECT status, text FROM documents WHERE status='purged'").fetchone()
-    assert row["text"] is None
+    assert archive_removed(store, timedelta(days=30)) == 1
+    row = store.db.execute("SELECT text, text_z FROM documents WHERE text_z IS NOT NULL").fetchone()
+    assert row["text"] is None and row["text_z"]
+
+    build_index(store, tmp_path, HashEmbedder())
+    svc = NoticeService(tmp_path)
+    svc.__dict__["embedder"] = HashEmbedder()
+    assert all(not h.title.startswith("Uzavírka") for h in svc.search("uzavírka silnice")[0])
+    hits, _ = svc.search("uzavírka silnice", include_removed=True)
+    assert hits[0].title == "Uzavírka silnice II/358" and hits[0].removed
+    detail = svc.notice(hits[0].notice_id)
+    assert detail.document_texts[0]["text"].startswith("Objízdná trasa")  # from the archive
+
+
+def test_lexical_only_mode_needs_no_model(service, tmp_path, monkeypatch):
+    from uredni_desky.update import build_index
+
+    build_index(service.store, tmp_path, HashEmbedder())
+    monkeypatch.setenv("UREDNI_DESKY_DENSE", "0")
+    svc = NoticeService(tmp_path)
+    assert svc.index.embedder is None
+    assert svc.search("Hrochův Týnec")[0][0].title == "Uzavírka silnice II/358"
 
 
 def test_swapped_index_is_picked_up_by_a_running_service(tmp_path, service):

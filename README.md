@@ -32,15 +32,33 @@ storage near Karviná", and it searches the notices and the text of their attach
 
 `uredni-desky evaluate` runs 32 questions written from real notices (`eval/queries.json`):
 some reuse the notice's words, some describe it in other words, some need a place filter.
-Measured on 15 December 2026 with ~16 000 of ~69 000 attachments processed:
+Measured on 15 December 2026 with ~20 000 of ~69 000 attachments processed (30 questions;
+two target notices had been taken down):
 
 | Mode | Recall@1 | Recall@5 | Recall@10 | MRR |
 |---|---|---|---|---|
-| hybrid | 0.66 | 0.91 | 0.97 | 0.78 |
-| embeddings only | 0.62 | 0.88 | 0.91 | 0.73 |
-| BM25 only | 0.66 | 0.78 | 0.91 | 0.72 |
+| hybrid | 0.70 | 0.93 | 0.97 | 0.79 |
+| embeddings only | 0.73 | 0.87 | 0.90 | 0.78 |
+| BM25 only | 0.63 | 0.80 | 0.90 | 0.72 |
 
-A search takes ~30 ms once the index is loaded (~6 s).
+## Serving footprint
+
+Passages and their BM25 index are in SQLite FTS5 on disk, vectors are float16 and
+memory-mapped, so the server starts instantly and holds little in memory:
+
+| | Memory (peak RSS) | Query |
+|---|---|---|
+| BM25 only (`UREDNI_DESKY_DENSE=0`) | ~70 MB | ~60 ms |
+| hybrid (Qwen3-Embedding-0.6B for the query) | ~0.9 GB on Apple silicon, ~2.5 GB on CPU | ~250 ms |
+
+The index takes ~0.5 GB on disk (262 000 passages, 67 000 vectors).
+
+## History
+
+Notices taken down stay in the database. Their document text is compressed after 30 days
+and their header stays in the index: `search_notices` with `include_removed=true` searches
+what used to be on the boards, `get_notice` still returns the text. History starts when the
+harvest started (14 December 2026), plus whatever older items boards keep in their feeds.
 
 ## Personal data
 
@@ -74,12 +92,12 @@ For OCR, put `ces.traineddata` from tesseract-ocr/tessdata_fast in `data/tessdat
 ## Keeping it current
 
 `uredni-desky update` does one incremental round: the board list from the catalog (weekly),
-new and removed notices, new attachments (newest first), OCR of up to 300 scans, dropping the
+new and removed notices, new attachments (newest first), OCR of up to 300 scans, compressing the
 text of notices taken down more than 30 days ago, and a new index built next to the live one
 and swapped in; a running server picks it up on its next query. Runs hold a lock, so a long
 run is never overlapped; a summary of each run is appended to `data/update.log.jsonl`.
-On macOS it can run from launchd every few hours (`StartInterval`, `WorkingDirectory` set to
-the repository).
+On macOS it can run from launchd once a day (`StartCalendarInterval`, `WorkingDirectory` set
+to the repository).
 
 Sizes (December 2026, ~340 boards, ~66 000 current notices, ~69 000 attachments):
 
@@ -87,6 +105,7 @@ Sizes (December 2026, ~340 boards, ~66 000 current notices, ~69 000 attachments)
 |---|---|
 | first download of attachments | ~42 GB transferred, only extracted text is kept |
 | database (`desky.sqlite`) | ~1 GB |
-| index + embedding cache | ~1.5 GB |
+| index + embedding cache | ~1 GB |
 | embedding model | 1.1 GB |
-| daily growth | ~1 500 notices, ~1 GB transferred; old text is dropped as notices come down |
+| daily run | all feeds ~65 MB (unchanged ones answer 304) + new attachments ~1 GB |
+| history growth | ~1 500 notices a day, ~7 MB of compressed text a day |

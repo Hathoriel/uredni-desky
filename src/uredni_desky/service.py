@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import date, timedelta
 from functools import cached_property
@@ -11,7 +12,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from .embeddings import CachedEmbedder, SentenceTransformerEmbedder
-from .index import Index, Passage
+from .index import Index, Passage, document_text
 from .lexical import strip_diacritics
 from .places import distance_km, find_place
 from .store import EXCLUDE_SQL, Store
@@ -78,6 +79,9 @@ class NoticeService:
 
     @cached_property
     def embedder(self):
+        """None with UREDNI_DESKY_DENSE=0: BM25 only, no 1+ GB model in memory."""
+        if os.environ.get("UREDNI_DESKY_DENSE", "1") == "0":
+            return None
         return CachedEmbedder(SentenceTransformerEmbedder(), self.data / "embeddings.sqlite")
 
     @property
@@ -180,10 +184,10 @@ class NoticeService:
     # --- operations -------------------------------------------------------------------------
 
     def search(self, query: str, *, place: str | None = None, radius_km: float | None = None,
-               posted_after: str | None = None, limit: int = 10
+               posted_after: str | None = None, include_removed: bool = False, limit: int = 10
                ) -> tuple[list[NoticeHit], PlaceFilter | None]:
         board_ids, pf = (self.boards_for_place(place, radius_km) if place else (None, None))
-        allowed = self._notice_ids(board_ids, posted_after, include_removed=False)
+        allowed = self._notice_ids(board_ids, posted_after, include_removed=include_removed)
         ranked = self._prefer_recent(self.index.search(query, limit=max(limit * 3, 30),
                                                        allowed=allowed))[:limit]
         passages = {nid: p for nid, _, p in ranked}
@@ -232,9 +236,9 @@ class NoticeService:
             return None
         texts, budget = [], max_chars
         for d in self.store.db.execute(
-                "SELECT name, url, status, pages, text FROM documents WHERE notice_id=?"
+                "SELECT name, url, status, pages, text, text_z FROM documents WHERE notice_id=?"
                 " ORDER BY id", (notice_id,)):
-            text = d["text"] or ""
+            text = document_text(d) or ""
             part = text[:max(budget, 0)]
             budget -= len(part)
             texts.append({"name": d["name"], "url": d["url"], "status": d["status"],

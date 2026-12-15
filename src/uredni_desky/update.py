@@ -12,6 +12,7 @@ import fcntl
 import json
 import shutil
 import time
+import zlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -20,9 +21,9 @@ from pathlib import Path
 from .store import Store
 
 BOARDS_EVERY = timedelta(days=7)  # the catalog dump is ~200 MB; new boards appear rarely
-DOCUMENTS_PER_RUN = 5000  # ~1 hour; the first fill takes several runs, newest notices first
+DOCUMENTS_PER_RUN = 100_000  # all new attachments; the first fill takes ~10 hours
 OCR_PER_RUN = 300
-PURGE_AFTER = timedelta(days=30)  # text of notices taken down this long ago is dropped
+ARCHIVE_AFTER = timedelta(days=30)  # text of notices taken down this long ago is compressed
 
 
 class Busy(Exception):
@@ -40,15 +41,21 @@ def lock(data: Path) -> Iterator[None]:
         yield
 
 
-def purge_removed(store: Store, older_than: timedelta = PURGE_AFTER) -> int:
-    """Drop document text of notices taken down long ago; their metadata stays."""
+def archive_removed(store: Store, older_than: timedelta = ARCHIVE_AFTER) -> int:
+    """Keep the history: compress the document text of notices taken down long ago.
+
+    Their header stays searchable (include_removed) and get_notice still returns the text;
+    zlib takes Czech text to about a third.
+    """
     cutoff = (datetime.now(UTC) - older_than).isoformat(timespec="seconds")
+    rows = store.db.execute(
+        "SELECT id, text FROM documents WHERE text IS NOT NULL AND notice_id IN"
+        " (SELECT id FROM notices WHERE removed_at IS NOT NULL AND removed_at < ?)",
+        (cutoff,)).fetchall()
     with store.db:
-        cur = store.db.execute(
-            "UPDATE documents SET text=NULL, status='purged' WHERE text IS NOT NULL AND notice_id"
-            " IN (SELECT id FROM notices WHERE removed_at IS NOT NULL AND removed_at < ?)",
-            (cutoff,))
-    return cur.rowcount
+        store.db.executemany("UPDATE documents SET text_z=?, text=NULL WHERE id=?",
+                             [(zlib.compress(r["text"].encode(), 9), r["id"]) for r in rows])
+    return len(rows)
 
 
 def build_index(store: Store, data: Path, embedder, progress=None) -> dict:
@@ -63,7 +70,7 @@ def build_index(store: Store, data: Path, embedder, progress=None) -> dict:
         live.rename(old)
     new.rename(live)
     shutil.rmtree(old, ignore_errors=True)
-    return {"passages": len(idx.passages), "embedded": len(idx.dense_rows)}
+    return {"passages": len(idx), "embedded": len(idx.dense_rows)}
 
 
 def run_update(data: Path, log: Callable[[str], None] = print,
@@ -105,7 +112,7 @@ def run_update(data: Path, log: Callable[[str], None] = print,
                                                             concurrency=48, per_host=3)))
     step("ocr", lambda: asyncio.run(process_documents(store, limit=ocr_limit, ocr_pass=True))
          if ocr_limit else {})
-    step("purge", lambda: {"documents": purge_removed(store)})
+    step("archive", lambda: {"documents": archive_removed(store)})
 
     def index():
         from .embeddings import CachedEmbedder, SentenceTransformerEmbedder

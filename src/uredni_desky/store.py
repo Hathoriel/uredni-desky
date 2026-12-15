@@ -109,6 +109,10 @@ class Store:
             for col in ("etag", "last_modified"):  # HTTP validators of the last full fetch
                 if col not in board_cols:
                     self.db.execute(f"ALTER TABLE boards ADD COLUMN {col} TEXT")
+        doc_cols = {r[1] for r in self.db.execute("PRAGMA table_info(documents)")}
+        if "text_z" not in doc_cols:  # zlib text of documents whose notice came down
+            with self.db:
+                self.db.execute("ALTER TABLE documents ADD COLUMN text_z BLOB")
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(notices)")}
         if "personal" not in cols:
             with self.db:
