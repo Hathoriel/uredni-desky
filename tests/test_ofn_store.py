@@ -151,3 +151,15 @@ def test_valid_ico():
     assert valid_ico("12345678") is None
     assert valid_ico("XXXXX") is None
     assert valid_ico("00270212") is None  # wrong check digit
+
+
+def test_html_escaped_strings_are_unescaped():
+    board = parse_board(feed(notice(1, **{
+        "název": {"cs": "Oprava &quot;U Lípy&quot;"},
+        "url": "https://x.cz/d?a=1&amp;b=2",
+        "dokument": [{"url": "https://x.cz/File.ashx?id_org=1&amp;id=2", "název": {"cs": "a"}}],
+    })))
+    n = board.notices[0]
+    assert n.title == 'Oprava "U Lípy"'
+    assert n.url == "https://x.cz/d?a=1&b=2"
+    assert n.documents[0].url == "https://x.cz/File.ashx?id_org=1&id=2"

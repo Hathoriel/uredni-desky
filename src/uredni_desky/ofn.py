@@ -8,6 +8,7 @@ accepts all of those and never fails on one bad record.
 from __future__ import annotations
 
 import hashlib
+import html
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
@@ -49,18 +50,23 @@ def _as_list(value: Any) -> list:
     return value if isinstance(value, list) else [value]
 
 
+def _clean(value: str) -> str:
+    """Some vendors HTML-escape JSON strings ("&amp;" in URLs, "&quot;" in titles)."""
+    return html.unescape(value).strip() if "&" in value else value.strip()
+
+
 def _text(value: Any) -> str | None:
     if value is None:
         return None
     if isinstance(value, str):
-        return value.strip() or None
+        return _clean(value) or None
     if isinstance(value, dict):
         for key in ("cs", "@value", "en"):
             if isinstance(value.get(key), str) and value[key].strip():
-                return value[key].strip()
+                return _clean(value[key])
         for v in value.values():
             if isinstance(v, str) and v.strip():
-                return v.strip()
+                return _clean(v)
     if isinstance(value, list):
         for item in value:
             if text := _text(item):
@@ -88,14 +94,14 @@ def _documents(value: Any) -> tuple[Document, ...]:
     docs = []
     for item in _as_list(value):
         if isinstance(item, dict) and isinstance(item.get("url"), str) and item["url"].strip():
-            docs.append(Document(url=item["url"].strip(), name=_text(item.get("název"))))
+            docs.append(Document(url=_clean(item["url"]), name=_text(item.get("název"))))
     return tuple(docs)
 
 
 def parse_notice(raw: dict) -> Notice | None:
     title = _text(raw.get("název"))
     iri = raw.get("iri") if isinstance(raw.get("iri"), str) else None
-    url = raw.get("url") if isinstance(raw.get("url"), str) else None
+    url = _clean(raw["url"]) if isinstance(raw.get("url"), str) else None
     documents = _documents(raw.get("dokument"))
     if not (title or documents):
         return None

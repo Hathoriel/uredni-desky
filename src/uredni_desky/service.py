@@ -64,6 +64,9 @@ class PlaceFilter(BaseModel):
     other_candidates: list[dict] = []
 
 
+RECENCY_FLOOR = 0.6
+
+
 def _norm(text: str | None) -> str:
     return strip_diacritics((text or "").casefold())
 
@@ -170,10 +173,34 @@ class NoticeService:
                ) -> tuple[list[NoticeHit], PlaceFilter | None]:
         board_ids, pf = (self.boards_for_place(place, radius_km) if place else (None, None))
         allowed = self._notice_ids(board_ids, posted_after, include_removed=False)
-        ranked = self.index.search(query, limit=limit, allowed=allowed)
+        ranked = self._prefer_recent(self.index.search(query, limit=max(limit * 3, 30),
+                                                       allowed=allowed))[:limit]
         passages = {nid: p for nid, _, p in ranked}
         return self._hits([nid for nid, _, _ in ranked], pf.centre if pf else None,
                           passages), pf
+
+    def _prefer_recent(self, ranked: list) -> list:
+        """Re-rank so that, among similar matches, current notices come first.
+
+        Some boards keep items "permanently" (valid until 2222), so a 2016 notice can match as
+        well as last week's. Relevance still dominates: a notice's score is multiplied by a
+        weight that falls from 1 (posted today) to 0.6 (a year old) and stays there.
+        """
+        if not ranked:
+            return ranked
+        marks = ",".join("?" * len(ranked))
+        posted = dict(self.store.db.execute(
+            f"SELECT id, posted FROM notices WHERE id IN ({marks})", [r[0] for r in ranked]))
+        today = date.today()
+
+        def weight(nid: int) -> float:
+            try:
+                age = (today - date.fromisoformat((posted.get(nid) or "")[:10])).days
+            except ValueError:
+                return RECENCY_FLOOR
+            return 1 - (1 - RECENCY_FLOOR) * min(max(age, 0), 365) / 365
+
+        return sorted(ranked, key=lambda r: -r[1] * weight(r[0]))
 
     def latest(self, *, place: str | None = None, radius_km: float | None = None,
                days: int = 14, limit: int = 30) -> tuple[list[NoticeHit], PlaceFilter | None]:
