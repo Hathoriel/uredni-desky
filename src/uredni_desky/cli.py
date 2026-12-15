@@ -156,7 +156,7 @@ def update(
     from .update import Busy, lock, run_update
 
     def log(line: str) -> None:
-        typer.echo(f"{datetime.now():%Y-%m-%d %H:%M:%S} {line}")
+        print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {line}", flush=True)  # launchd: a file
 
     try:
         with lock(DATA):
