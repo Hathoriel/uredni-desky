@@ -2,6 +2,7 @@
 name = "uredni-desky"
 version = "0.1.0"
 description = "Search and MCP server over Czech official notice boards (úřední desky)"
+license = "MIT"
 readme = "README.md"
 authors = [
     { name = "Hathoriel" }

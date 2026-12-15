@@ -1,0 +1,121 @@
+"""One scheduled update: new boards, new notices, their documents, a fresh index.
+
+Every step only does what changed since the last run, so a run takes minutes once the first
+fill is done. Runs hold a lock, so a slow run is never overlapped by the next one; the index
+is built next to the live one and swapped in, so a running server never reads half of it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import json
+import shutil
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from .store import Store
+
+BOARDS_EVERY = timedelta(days=7)  # the catalog dump is ~200 MB; new boards appear rarely
+DOCUMENTS_PER_RUN = 5000  # ~1 hour; the first fill takes several runs, newest notices first
+OCR_PER_RUN = 300
+PURGE_AFTER = timedelta(days=30)  # text of notices taken down this long ago is dropped
+
+
+class Busy(Exception):
+    pass
+
+
+@contextmanager
+def lock(data: Path) -> Iterator[None]:
+    data.mkdir(parents=True, exist_ok=True)
+    with (data / "update.lock").open("w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Busy("another update or document run is in progress") from None
+        yield
+
+
+def purge_removed(store: Store, older_than: timedelta = PURGE_AFTER) -> int:
+    """Drop document text of notices taken down long ago; their metadata stays."""
+    cutoff = (datetime.now(UTC) - older_than).isoformat(timespec="seconds")
+    with store.db:
+        cur = store.db.execute(
+            "UPDATE documents SET text=NULL, status='purged' WHERE text IS NOT NULL AND notice_id"
+            " IN (SELECT id FROM notices WHERE removed_at IS NOT NULL AND removed_at < ?)",
+            (cutoff,))
+    return cur.rowcount
+
+
+def build_index(store: Store, data: Path, embedder, progress=None) -> dict:
+    """Build into index.new, then swap it in place of index."""
+    from .index import Index
+
+    live, new, old = data / "index", data / "index.new", data / "index.old"
+    shutil.rmtree(new, ignore_errors=True)
+    idx = Index.build(store, embedder, new, progress=progress)
+    shutil.rmtree(old, ignore_errors=True)
+    if live.exists():
+        live.rename(old)
+    new.rename(live)
+    shutil.rmtree(old, ignore_errors=True)
+    return {"passages": len(idx.passages), "embedded": len(idx.dense_rows)}
+
+
+def run_update(data: Path, log: Callable[[str], None] = print,
+               documents_limit: int = DOCUMENTS_PER_RUN, ocr_limit: int = OCR_PER_RUN) -> dict:
+    from .documents import process_documents
+    from .harvest import harvest
+    from .places import locate_boards
+
+    report: dict = {"started": datetime.now(UTC).isoformat(timespec="seconds")}
+    store = Store(data / "desky.sqlite")
+
+    def step(name: str, fn):
+        started = time.perf_counter()
+        try:
+            result = fn()
+        except Exception as e:  # one failing step must not block the others
+            result = {"error": f"{type(e).__name__}: {e}"[:300]}
+        report[name] = result
+        report.setdefault("seconds", {})[name] = round(time.perf_counter() - started)
+        log(f"{name}: {json.dumps(result, ensure_ascii=False)}")
+
+    dump = data / "nkod.trig"
+    stale = (not dump.exists() or datetime.now() - datetime.fromtimestamp(dump.stat().st_mtime)
+             > BOARDS_EVERY)
+    if stale:
+        def boards():
+            from .sources import boards_from_dump, download_dump, save_boards
+
+            download_dump(dump)
+            found = boards_from_dump(dump)
+            save_boards(found, data / "boards.json")
+            store.upsert_boards(found)
+            return {"boards": len(found)}
+
+        step("boards", boards)
+    step("locate", lambda: locate_boards(store))
+    step("harvest", lambda: asyncio.run(harvest(store)))
+    step("documents", lambda: asyncio.run(process_documents(store, limit=documents_limit,
+                                                            concurrency=48, per_host=3)))
+    step("ocr", lambda: asyncio.run(process_documents(store, limit=ocr_limit, ocr_pass=True))
+         if ocr_limit else {})
+    step("purge", lambda: {"documents": purge_removed(store)})
+
+    def index():
+        from .embeddings import CachedEmbedder, SentenceTransformerEmbedder
+
+        embedder = CachedEmbedder(SentenceTransformerEmbedder(), data / "embeddings.sqlite")
+        return build_index(store, data, embedder)
+
+    step("index", index)
+    report["stats"] = store.stats()
+    report["finished"] = datetime.now(UTC).isoformat(timespec="seconds")
+    with (data / "update.log.jsonl").open("a") as f:
+        f.write(json.dumps(report, ensure_ascii=False) + "\n")
+    return report

@@ -100,7 +100,7 @@ def service(tmp_path):
     store.save_document(doc, status="text", text="Objízdná trasa vede přes obec Hrochův Týnec.")
     Index.build(store, HashEmbedder(), tmp_path / "index")
     svc = NoticeService(tmp_path)
-    svc.__dict__["index"] = Index.load(tmp_path / "index", HashEmbedder())
+    svc.__dict__["_index"] = Index.load(tmp_path / "index", HashEmbedder())
     return svc
 
 
@@ -142,3 +142,48 @@ def test_abbreviations_are_spelled_out():
     assert "číslo popisné" in expand("ČOV Štětkovice, čp. 10")
     assert "vysoké napětí" in expand("stavba kabelového vedení VN v p.p.č. 518")
     assert expand("Konvent a kavárna") == "Konvent a kavárna"  # no "VN"/"NN" inside words
+
+
+def test_update_lock_is_exclusive(tmp_path):
+    from uredni_desky.update import Busy, lock
+
+    with lock(tmp_path), pytest.raises(Busy), lock(tmp_path):
+        pass
+    with lock(tmp_path):  # released after the first run
+        pass
+
+
+def test_purge_drops_text_of_long_removed_notices(service):
+    from datetime import timedelta
+
+    from uredni_desky.update import purge_removed
+
+    store = service.store
+    with store.db:
+        store.db.execute("UPDATE notices SET removed_at='2020-01-01T00:00:00+00:00'"
+                         " WHERE title LIKE 'Uzavírka%'")
+    assert purge_removed(store, timedelta(days=30)) == 1
+    row = store.db.execute("SELECT status, text FROM documents WHERE status='purged'").fetchone()
+    assert row["text"] is None
+
+
+def test_swapped_index_is_picked_up_by_a_running_service(tmp_path, service):
+    from uredni_desky.update import build_index
+
+    svc = NoticeService(tmp_path)
+    svc.__dict__["embedder"] = HashEmbedder()
+    build_index(svc.store, tmp_path, HashEmbedder())
+    first = svc.index
+    assert svc.index is first  # not reloaded while unchanged
+    svc.store.sync_board("blansko", parse_board(feed(
+        notice(3, **{"název": {"cs": "Záměr prodeje pozemku u školy"}}),
+        notice(4, **{"název": {"cs": "Výběrové řízení na ředitele školy"}}),
+    )))
+    import os
+    import time
+    build_index(svc.store, tmp_path, HashEmbedder())
+    meta = tmp_path / "index" / "meta.json"
+    os.utime(meta, ns=(time.time_ns(), time.time_ns() + 10**9))  # coarse clocks
+    assert svc.index is not first
+    assert svc.search("výběrové řízení ředitel")[0][0].title.startswith("Výběrové")
+    assert not (tmp_path / "index.new").exists() and not (tmp_path / "index.old").exists()

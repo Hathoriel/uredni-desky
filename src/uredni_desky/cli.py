@@ -84,7 +84,7 @@ def documents(
     ),
 ):
     """Download pending attachments of current notices and extract their text."""
-    from .documents import process_documents
+    from .update import Busy, lock
 
     store = _store()
     done = 0
@@ -95,7 +95,19 @@ def documents(
         if done % 200 == 0:
             typer.echo(f"{done} documents...")
 
-    totals = asyncio.run(
+    try:
+        with lock(DATA):
+            totals = _process(store, limit, concurrency, per_host, ocr, courts, ocr_pass, progress)
+    except Busy as e:
+        typer.echo(str(e))
+        raise typer.Exit(1) from None
+    typer.echo(json.dumps(totals, ensure_ascii=False))
+
+
+def _process(store, limit, concurrency, per_host, ocr, courts, ocr_pass, progress):
+    from .documents import process_documents
+
+    return asyncio.run(
         process_documents(
             store,
             limit=limit,
@@ -107,7 +119,6 @@ def documents(
             progress=progress,
         )
     )
-    typer.echo(json.dumps(totals, ensure_ascii=False))
 
 
 @app.command()
@@ -122,15 +133,36 @@ def locate():
 def index():
     """Build the hybrid search index over current notices and their documents' text."""
     from .embeddings import CachedEmbedder, SentenceTransformerEmbedder
-    from .index import Index
 
     embedder = CachedEmbedder(SentenceTransformerEmbedder(), DATA / "embeddings.sqlite")
 
     def progress(done, total):
         typer.echo(f"embedded {done}/{total}")
 
-    idx = Index.build(_store(), embedder, DATA / "index", progress=progress)
-    typer.echo(f"{len(idx.passages)} passages indexed")
+    from .update import build_index
+
+    result = build_index(_store(), DATA, embedder, progress=progress)
+    typer.echo(f"{result['passages']} passages indexed, {result['embedded']} embedded")
+
+
+@app.command()
+def update(
+    documents_limit: int = typer.Option(5000, help="Attachments to fetch in this run."),
+    ocr_limit: int = typer.Option(300, help="Scans to OCR in this run."),
+):
+    """Scheduled update: boards (weekly), notices, new attachments, OCR, purge, index."""
+    from datetime import datetime
+
+    from .update import Busy, lock, run_update
+
+    def log(line: str) -> None:
+        typer.echo(f"{datetime.now():%Y-%m-%d %H:%M:%S} {line}")
+
+    try:
+        with lock(DATA):
+            run_update(DATA, log, documents_limit=documents_limit, ocr_limit=ocr_limit)
+    except Busy as e:
+        log(f"skipped: {e}")
 
 
 @app.command()

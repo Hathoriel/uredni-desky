@@ -77,9 +77,20 @@ class NoticeService:
         self.store = Store(data / "desky.sqlite")
 
     @cached_property
+    def embedder(self):
+        return CachedEmbedder(SentenceTransformerEmbedder(), self.data / "embeddings.sqlite")
+
+    @property
     def index(self) -> Index:
-        embedder = CachedEmbedder(SentenceTransformerEmbedder(), self.data / "embeddings.sqlite")
-        return Index.load(self.data / "index", embedder)
+        """The index, reloaded when a scheduled update has swapped in a new one."""
+        if "_index" in self.__dict__ and "_index_stamp" not in self.__dict__:
+            return self.__dict__["_index"]  # set directly (tests)
+        meta = self.data / "index" / "meta.json"
+        stamp = meta.stat().st_mtime_ns
+        if self.__dict__.get("_index_stamp") != stamp:
+            self.__dict__["_index"] = Index.load(self.data / "index", self.embedder)
+            self.__dict__["_index_stamp"] = stamp
+        return self.__dict__["_index"]
 
     # --- filters ----------------------------------------------------------------------------
 
