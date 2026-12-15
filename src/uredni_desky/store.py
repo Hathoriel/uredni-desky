@@ -95,6 +95,8 @@ def now() -> str:
 
 class Store:
     def __init__(self, path: Path, readonly: bool = False) -> None:
+        self.readonly = readonly
+        self.memo: dict[tuple[str, str], object] = {}  # lookups a read-only store cannot save
         if readonly:  # a snapshot nothing writes to (the hosted server): no locks, no migrations
             self.db = sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True,
                                       check_same_thread=False)

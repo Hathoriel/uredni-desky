@@ -221,3 +221,59 @@ def test_snapshot_serves_read_only(service, tmp_path, monkeypatch):
     hit = svc.search("Hrochův Týnec")[0][0]
     assert "Hrochův Týnec" in svc.notice(hit.notice_id, 2000).document_texts[0]["text"]
     assert sorted(p.name for p in out.iterdir()) == ["desky.sqlite", "index"]  # nothing written
+
+
+def test_place_lookup_on_readonly_snapshot_does_not_write(tmp_path, monkeypatch):
+    """The hosted server opens an immutable snapshot: a place missing from the cache must still resolve."""
+    from uredni_desky import places
+    from uredni_desky.store import Store
+
+    Store(tmp_path / "d.sqlite").db.close()  # create schema
+    ro = Store(tmp_path / "d.sqlite", readonly=True)
+    calls = []
+
+    def fake_ruian(http, layer, where, fields, geometry):
+        calls.append(layer)
+        if layer == places.MUNICIPALITY_LAYER:
+            return [{"attributes": {"kod": 581283, "nazev": "Blansko", "okres": 3701},
+                     "geometry": {"x": 16.65, "y": 49.36}}]
+        return [{"attributes": {"kod": 3701, "nazev": "Blansko"}}]
+
+    monkeypatch.setattr(places, "_ruian", fake_ruian)
+    monkeypatch.setattr(places, "_centre", lambda g: (g["y"], g["x"]))
+    first = places.find_place(ro, "Blansko")
+    assert first[0]["name"] == "Blansko"
+    assert places.find_place(ro, "Blansko") == first
+    assert len(calls) == 2  # second call served from memory
+
+
+def test_one_office_does_not_fill_every_place():
+    svc = object.__new__(NoticeService)
+    offices = {1: ("Brno", 0, 0), 2: ("Brno", 0, 0), 3: ("Brno", 0, 0), 4: ("Brno", 0, 0),
+               5: ("Kanice", 0, 0)}
+    svc._offices = lambda ids: offices
+    ranked = [(i, 1 / i, None) for i in range(1, 6)]
+    assert [r[0] for r in svc._diversify(ranked, 4)] == [1, 2, 3, 5]
+    assert [r[0] for r in svc._diversify(ranked, 10)] == [1, 2, 3, 5, 4]  # rest fills in
+
+
+def test_nearer_offices_win_among_similar_matches():
+    svc = object.__new__(NoticeService)
+    centre = {"lat": 49.36, "lon": 16.66}
+    svc._offices = lambda ids: {1: ("far", 49.19, 16.61), 2: ("near", 49.36, 16.66)}
+    ranked = [(1, 1.0, None), (2, 0.9, None)]
+    assert [r[0] for r in svc._prefer_near(ranked, centre, 20)] == [2, 1]
+    ranked = [(1, 1.0, None), (2, 0.5, None)]  # relevance still dominates
+    assert [r[0] for r in svc._prefer_near(ranked, centre, 20)] == [1, 2]
+
+
+def test_agent_feedback_appends_a_line(tmp_path, monkeypatch):
+    from uredni_desky import feedback, server
+
+    monkeypatch.setenv("UREDNI_DESKY_FEEDBACK_DIR", str(tmp_path / "fb"))
+    receipt = server.agent_feedback(task="Pozemky na prodej u Blanska", outcome="partial",
+                                    rating=3, notices_used=[1, 2], problems="radius failed")
+    assert receipt.recorded
+    [entry] = feedback.read(tmp_path)
+    assert entry["outcome"] == "partial" and entry["notices_used"] == [1, 2]
+    assert entry["problems"] == "radius failed"

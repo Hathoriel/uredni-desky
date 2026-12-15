@@ -242,5 +242,17 @@ def stats():
     typer.echo(json.dumps(_store().stats(), ensure_ascii=False, indent=1))
 
 
+@app.command("feedback")
+def show_feedback(last: int = typer.Option(20, help="How many of the newest entries.")):
+    """What agents reported with agent_feedback (UREDNI_DESKY_FEEDBACK_DIR)."""
+    from . import feedback
+
+    for e in feedback.read(DATA)[-last:]:
+        typer.echo(f"{e['ts']} {e['outcome']} {e['rating']}/5  {e['task']}")
+        for key in ("problems", "suggestion"):
+            if e.get(key):
+                typer.echo(f"    {key}: {e[key]}")
+
+
 def main() -> None:
     app()

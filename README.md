@@ -28,7 +28,10 @@ storage near Karviná", and it searches the notices and the text of their attach
    every attachment would take days). The two rankings are fused with reciprocal rank
    fusion; office abbreviations (ČOV, VN, k.ú., OOP…) are spelled out in headers and
    queries, and among similar matches recent notices come first.
-6. **MCP server** (`serve`): `search_notices`, `get_notice`, `latest_notices`, `list_boards`.
+6. **MCP server** (`serve`): `search_notices`, `get_notice`, `latest_notices`, `list_boards`,
+   and `agent_feedback`, where agents report how a task went (`uredni-desky feedback` lists it).
+   Results within a radius favour nearer offices, and one office fills at most three places
+   before others get a turn.
 
 ## Retrieval quality
 

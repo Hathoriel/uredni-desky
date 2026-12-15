@@ -66,6 +66,8 @@ class PlaceFilter(BaseModel):
 
 
 RECENCY_FLOOR = 0.6
+NEAR_FLOOR = 0.7  # weight of a notice at the edge of the radius
+PER_OFFICE = 3  # notices from one office before other offices get a turn
 
 
 def _norm(text: str | None) -> str:
@@ -194,11 +196,54 @@ class NoticeService:
                ) -> tuple[list[NoticeHit], PlaceFilter | None]:
         board_ids, pf = (self.boards_for_place(place, radius_km) if place else (None, None))
         allowed = self._notice_ids(board_ids, posted_after, include_removed=include_removed)
-        ranked = self._prefer_recent(self.index.search(query, limit=max(limit * 3, 30),
-                                                       allowed=allowed))[:limit]
+        ranked = self._prefer_recent(self.index.search(query, limit=max(limit * 6, 60),
+                                                       allowed=allowed))
+        if pf and pf.centre and pf.radius_km:
+            ranked = self._prefer_near(ranked, pf.centre, pf.radius_km)
+        ranked = self._diversify(ranked, limit)
         passages = {nid: p for nid, _, p in ranked}
         return self._hits([nid for nid, _, _ in ranked], pf.centre if pf else None,
                           passages), pf
+
+    def _offices(self, ids: list[int]) -> dict[int, tuple]:
+        marks = ",".join("?" * len(ids))
+        return {r[0]: (r[1], r[2], r[3]) for r in self.store.db.execute(
+            "SELECT n.id, coalesce(b.publisher, b.title), b.lat, b.lon FROM notices n"
+            f" JOIN boards b ON b.id = n.board_id WHERE n.id IN ({marks})", ids)}
+
+    def _prefer_near(self, ranked: list, centre: dict, radius_km: float) -> list:
+        """Within a radius, nearer offices first among similar matches: the weight falls
+        from 1 at the centre to NEAR_FLOOR at the edge of the radius."""
+        if not ranked:
+            return ranked
+        offices = self._offices([r[0] for r in ranked])
+
+        def weight(nid: int) -> float:
+            _, lat, lon = offices.get(nid, (None, None, None))
+            if lat is None:
+                return NEAR_FLOOR
+            d = distance_km(centre["lat"], centre["lon"], lat, lon)
+            return 1 - (1 - NEAR_FLOOR) * min(d / radius_km, 1)
+
+        return sorted(((nid, score * weight(nid), p) for nid, score, p in ranked),
+                      key=lambda r: -r[1])
+
+    def _diversify(self, ranked: list, limit: int) -> list:
+        """At most PER_OFFICE notices from one office before others get a turn, so a big
+        city with several boards (Brno) does not fill every place. If there are not enough
+        other offices, the rest is filled in rank order."""
+        if not ranked:
+            return ranked
+        offices = self._offices([r[0] for r in ranked])
+        taken, rest, count = [], [], {}
+        for r in ranked:
+            office = offices.get(r[0], (None,))[0]
+            if count.get(office, 0) < PER_OFFICE:
+                count[office] = count.get(office, 0) + 1
+                taken.append(r)
+            else:
+                rest.append(r)
+        return (taken + rest)[:limit]
 
     def _prefer_recent(self, ranked: list) -> list:
         """Re-rank so that, among similar matches, current notices come first.

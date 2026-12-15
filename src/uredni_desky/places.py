@@ -24,11 +24,16 @@ ADDRESS_LAYER, MUNICIPALITY_LAYER, DISTRICT_LAYER = 1, 12, 15
 
 
 def _cached(store: Store, kind: str, key: str):
+    if (kind, key) in store.memo:
+        return store.memo[(kind, key)]
     row = store.db.execute("SELECT value FROM lookups WHERE kind=? AND key=?", (kind, key)).fetchone()
     return json.loads(row["value"]) if row else None
 
 
 def _cache(store: Store, kind: str, key: str, value) -> None:
+    if store.readonly:  # the hosted snapshot is immutable: keep the answer for this process only
+        store.memo[(kind, key)] = value
+        return
     with store.db:
         store.db.execute("INSERT OR REPLACE INTO lookups VALUES (?, ?, ?, ?)",
                          (kind, key, json.dumps(value, ensure_ascii=False), now()))
