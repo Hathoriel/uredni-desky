@@ -189,7 +189,7 @@ async def process_documents(
                         content_type = r.headers.get("content-type")
                 except _Skip as e:
                     return _save(doc["id"], "skipped", error=str(e))
-                except (_Fail, httpx.HTTPError, OSError) as e:
+                except (_Fail, httpx.HTTPError, httpx.InvalidURL, OSError) as e:
                     return _save(doc["id"], "failed", error=f"{type(e).__name__}: {e}"[:300])
                 with path.open("rb") as f:
                     head = f.read(8)
@@ -205,7 +205,13 @@ async def process_documents(
             if progress:
                 progress(doc_id, status)
 
-        await asyncio.gather(*(one(d) for d in docs))
+        async def guarded(doc) -> None:
+            try:
+                await one(doc)
+            except Exception as e:  # one bad attachment must not stop the run
+                _save(doc["id"], "failed", error=f"{type(e).__name__}: {e}"[:300])
+
+        await asyncio.gather(*(guarded(d) for d in docs))
     return dict(totals)
 
 
