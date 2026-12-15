@@ -104,6 +104,11 @@ class Store:
         self._migrate()
 
     def _migrate(self) -> None:
+        board_cols = {r[1] for r in self.db.execute("PRAGMA table_info(boards)")}
+        with self.db:
+            for col in ("etag", "last_modified"):  # HTTP validators of the last full fetch
+                if col not in board_cols:
+                    self.db.execute(f"ALTER TABLE boards ADD COLUMN {col} TEXT")
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(notices)")}
         if "personal" not in cols:
             with self.db:
@@ -143,6 +148,19 @@ class Store:
 
     def boards(self) -> list[sqlite3.Row]:
         return self.db.execute("SELECT * FROM boards ORDER BY id").fetchall()
+
+    def record_validators(self, board_id: str, etag: str | None,
+                          last_modified: str | None) -> None:
+        with self.db:
+            self.db.execute("UPDATE boards SET etag=?, last_modified=? WHERE id=?",
+                            (etag, last_modified, board_id))
+
+    def record_unchanged(self, board_id: str) -> None:
+        """The feed answered 304 Not Modified: nothing to sync, the board is fine."""
+        at = now()
+        with self.db:
+            self.db.execute("UPDATE boards SET last_fetch_at=?, last_ok_at=?, last_status='ok',"
+                            " last_error=NULL WHERE id=?", (at, at, board_id))
 
     def record_failure(self, board_id: str, status: str, error: str | None) -> None:
         with self.db:

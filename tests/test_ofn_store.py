@@ -163,3 +163,27 @@ def test_html_escaped_strings_are_unescaped():
     assert n.title == 'Oprava "U Lípy"'
     assert n.url == "https://x.cz/d?a=1&b=2"
     assert n.documents[0].url == "https://x.cz/File.ashx?id_org=1&id=2"
+
+
+async def test_unchanged_feed_is_not_downloaded_again(tmp_path):
+    import httpx
+    import respx
+
+    from uredni_desky.harvest import harvest
+
+    store = Store(tmp_path / "t.sqlite")
+    store.upsert_boards([{"id": "b1", "feed_url": "https://example.cz/deska.json"}])
+    import json
+
+    body = json.dumps(feed(notice(1)), ensure_ascii=False)
+    with respx.mock:
+        route = respx.get("https://example.cz/deska.json")
+        route.side_effect = lambda req: (
+            httpx.Response(304) if req.headers.get("if-none-match") == '"v1"'
+            else httpx.Response(200, text=body, headers={"etag": '"v1"'}))
+        assert (await harvest(store))["ok"] == 1
+        assert (await harvest(store))["unchanged"] == 1
+        assert route.calls[1].request.headers["if-none-match"] == '"v1"'
+    row = store.db.execute("SELECT last_status, etag FROM boards").fetchone()
+    assert tuple(row) == ("ok", '"v1"')
+    assert store.db.execute("SELECT COUNT(*) FROM notices WHERE removed_at IS NULL").fetchone()[0] == 1

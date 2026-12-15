@@ -30,16 +30,26 @@ def _decode(content: bytes):
     return json.loads(text, strict=False)
 
 
-async def fetch_board(http: httpx.AsyncClient, url: str):
-    r = await http.get(url, headers={"accept": "application/ld+json, application/json;q=0.9"})
+async def fetch_board(http: httpx.AsyncClient, url: str, etag: str | None = None,
+                      last_modified: str | None = None):
+    """(status, board, error, validators); status "unchanged" when the server says 304."""
+    headers = {"accept": "application/ld+json, application/json;q=0.9"}
+    if etag:
+        headers["if-none-match"] = etag
+    if last_modified:
+        headers["if-modified-since"] = last_modified
+    r = await http.get(url, headers=headers)
+    validators = (r.headers.get("etag"), r.headers.get("last-modified"))
+    if r.status_code == 304:
+        return "unchanged", None, None, validators
     if r.status_code >= 400:
-        return f"http_{r.status_code}", None, f"HTTP {r.status_code}"
+        return f"http_{r.status_code}", None, f"HTTP {r.status_code}", validators
     if len(r.content) > MAX_FEED_BYTES:
-        return "error", None, f"feed too large ({len(r.content)} B)"
+        return "error", None, f"feed too large ({len(r.content)} B)", validators
     try:
-        return "ok", parse_board(_decode(r.content)), None
+        return "ok", parse_board(_decode(r.content)), None, validators
     except (json.JSONDecodeError, NotABoard) as e:
-        return "not_a_board", None, f"{type(e).__name__}: {e}"[:300]
+        return "not_a_board", None, f"{type(e).__name__}: {e}"[:300], validators
 
 
 async def harvest(
@@ -62,14 +72,23 @@ async def harvest(
         async def one(board) -> None:
             host = urlsplit(board["feed_url"]).netloc
             async with hosts[host], overall:
+                # validators only for a board whose last fetch went through, so a fixed
+                # parser re-reads feeds that failed before
+                ok = board["last_status"] == "ok"
                 try:
-                    status, parsed, error = await fetch_board(http, board["feed_url"])
+                    status, parsed, error, validators = await fetch_board(
+                        http, board["feed_url"], board["etag"] if ok else None,
+                        board["last_modified"] if ok else None)
                 except (httpx.HTTPError, OSError) as e:
                     status, parsed, error = "error", None, f"{type(e).__name__}: {e}"[:300]
+                    validators = (None, None)
             total[status] += 1
             counts = None
-            if parsed is not None:
+            if status == "unchanged":
+                store.record_unchanged(board["id"])
+            elif parsed is not None:
                 counts = store.sync_board(board["id"], parsed, seen_at)
+                store.record_validators(board["id"], *validators)
                 for k, v in counts.items():
                     total[k] += v
             else:
