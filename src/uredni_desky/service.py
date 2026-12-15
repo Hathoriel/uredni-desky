@@ -1,0 +1,217 @@
+"""Queries over the store and index, shared by the MCP server, the CLI and the evaluation."""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import date, timedelta
+from functools import cached_property
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from .embeddings import CachedEmbedder, SentenceTransformerEmbedder
+from .index import Index, Passage
+from .lexical import strip_diacritics
+from .places import distance_km, find_place
+from .store import Store
+
+SNIPPET_CHARS = 400
+
+
+class DocumentRef(BaseModel):
+    name: str | None
+    url: str
+    text_status: str = Field(description="text, ocr (scanned, read by OCR), empty, skipped, "
+                                         "failed or pending")
+
+
+class NoticeHit(BaseModel):
+    notice_id: int
+    title: str
+    office: str = Field(description="Who posted it (the board's operator)")
+    place: str | None = Field(description="Municipality, district and region of the office")
+    posted: str | None
+    relevant_until: str | None
+    ref_number: str | None
+    agendas: list[str]
+    url: str | None = Field(description="The notice on the office's own board")
+    documents: list[DocumentRef]
+    snippet: str | None = Field(None, description="The passage that matched the query")
+    distance_km: float | None = None
+    removed: bool = False
+
+
+class NoticeDetail(NoticeHit):
+    document_texts: list[dict] = Field(description="Extracted text of each document, trimmed")
+
+
+class BoardInfo(BaseModel):
+    office: str
+    place: str | None
+    notices: int | None
+    status: str | None
+    last_ok_at: str | None
+    page_url: str | None
+    feed_url: str
+
+
+class PlaceFilter(BaseModel):
+    name: str
+    matched_boards: int
+    centre: dict | None = None
+    radius_km: float | None = None
+    other_candidates: list[dict] = []
+
+
+def _norm(text: str | None) -> str:
+    return strip_diacritics((text or "").casefold())
+
+
+class NoticeService:
+    def __init__(self, data: Path) -> None:
+        self.data = data
+        self.store = Store(data / "desky.sqlite")
+
+    @cached_property
+    def index(self) -> Index:
+        embedder = CachedEmbedder(SentenceTransformerEmbedder(), self.data / "embeddings.sqlite")
+        return Index.load(self.data / "index", embedder)
+
+    # --- filters ----------------------------------------------------------------------------
+
+    def boards_for_place(self, place: str, radius_km: float | None = None
+                         ) -> tuple[set[str], PlaceFilter]:
+        rows = self.store.db.execute(
+            "SELECT id, title, publisher, obec, okres, kraj, lat, lon FROM boards").fetchall()
+        if radius_km:
+            candidates = find_place(self.store, place)
+            if not candidates:
+                return set(), PlaceFilter(name=place, matched_boards=0, radius_km=radius_km)
+            centre = candidates[0]
+            ids = {r["id"] for r in rows if r["lat"] is not None
+                   and distance_km(centre["lat"], centre["lon"], r["lat"], r["lon"]) <= radius_km}
+            return ids, PlaceFilter(name=place, matched_boards=len(ids), radius_km=radius_km,
+                                    centre=centre, other_candidates=candidates[1:6])
+        want = _norm(re.sub(r"^(okres|kraj|obec|město|mesto)\s+", "", place.strip(), flags=re.I))
+        ids = set()
+        for r in rows:
+            fields = [r["obec"], r["okres"], r["kraj"], r["title"], r["publisher"]]
+            if any(want and want in _norm(f) for f in fields):
+                ids.add(r["id"])
+        return ids, PlaceFilter(name=place, matched_boards=len(ids))
+
+    def _notice_ids(self, board_ids: set[str] | None, posted_after: str | None,
+                    include_removed: bool) -> set[int] | None:
+        if board_ids is None and not posted_after and include_removed:
+            return None
+        sql, args = "SELECT id FROM notices WHERE 1=1", []
+        if not include_removed:
+            sql += " AND removed_at IS NULL"
+        if posted_after:
+            sql += " AND posted >= ?"
+            args.append(posted_after)
+        if board_ids is not None:
+            if not board_ids:
+                return set()
+            sql += f" AND board_id IN ({','.join('?' * len(board_ids))})"
+            args.extend(board_ids)
+        return {r[0] for r in self.store.db.execute(sql, args)}
+
+    # --- results ----------------------------------------------------------------------------
+
+    def _hits(self, ids: list[int], centre: dict | None = None,
+              passages: dict[int, Passage] | None = None) -> list[NoticeHit]:
+        if not ids:
+            return []
+        marks = ",".join("?" * len(ids))
+        rows = {r["id"]: r for r in self.store.db.execute(
+            "SELECT n.*, b.publisher, b.title AS board_title, b.obec, b.okres, b.kraj, b.lat,"
+            f" b.lon FROM notices n JOIN boards b ON b.id = n.board_id WHERE n.id IN ({marks})",
+            ids)}
+        docs: dict[int, list[DocumentRef]] = {}
+        for d in self.store.db.execute(
+                f"SELECT notice_id, name, url, status FROM documents WHERE notice_id IN ({marks})"
+                " ORDER BY id", ids):
+            docs.setdefault(d["notice_id"], []).append(
+                DocumentRef(name=d["name"], url=d["url"], text_status=d["status"]))
+        hits = []
+        for nid in ids:
+            r = rows.get(nid)
+            if r is None:
+                continue
+            place = ", ".join(dict.fromkeys(p for p in (r["obec"], f"okres {r['okres']}"
+                                                         if r["okres"] else None, r["kraj"]) if p))
+            snippet = None
+            if passages and nid in passages:
+                text = passages[nid].text
+                snippet = text[:SNIPPET_CHARS] + ("…" if len(text) > SNIPPET_CHARS else "")
+            dist = None
+            if centre and r["lat"] is not None:
+                dist = round(distance_km(centre["lat"], centre["lon"], r["lat"], r["lon"]), 1)
+            hits.append(NoticeHit(
+                notice_id=nid, title=r["title"],
+                office=r["board_title"] if (r["publisher"] or "").startswith("Ministerstvo sprav")
+                else (r["publisher"] or r["board_title"] or "?"),
+                place=place or None, posted=r["posted"], relevant_until=r["relevant_until"],
+                ref_number=r["ref_number"], agendas=json.loads(r["agendas"] or "[]"),
+                url=r["url"], documents=docs.get(nid, []), snippet=snippet, distance_km=dist,
+                removed=r["removed_at"] is not None,
+            ))
+        return hits
+
+    # --- operations -------------------------------------------------------------------------
+
+    def search(self, query: str, *, place: str | None = None, radius_km: float | None = None,
+               posted_after: str | None = None, limit: int = 10
+               ) -> tuple[list[NoticeHit], PlaceFilter | None]:
+        board_ids, pf = (self.boards_for_place(place, radius_km) if place else (None, None))
+        allowed = self._notice_ids(board_ids, posted_after, include_removed=False)
+        ranked = self.index.search(query, limit=limit, allowed=allowed)
+        passages = {nid: p for nid, _, p in ranked}
+        return self._hits([nid for nid, _, _ in ranked], pf.centre if pf else None,
+                          passages), pf
+
+    def latest(self, *, place: str | None = None, radius_km: float | None = None,
+               days: int = 14, limit: int = 30) -> tuple[list[NoticeHit], PlaceFilter | None]:
+        board_ids, pf = (self.boards_for_place(place, radius_km) if place else (None, None))
+        since = (date.today() - timedelta(days=days)).isoformat()
+        allowed = self._notice_ids(board_ids, since, include_removed=False)
+        if not allowed:
+            return [], pf
+        marks = ",".join("?" * len(allowed))
+        ids = [r[0] for r in self.store.db.execute(
+            f"SELECT id FROM notices WHERE id IN ({marks}) ORDER BY posted DESC, id DESC"
+            f" LIMIT {int(limit)}", list(allowed))]
+        return self._hits(ids, pf.centre if pf else None), pf
+
+    def notice(self, notice_id: int, max_chars: int = 20_000) -> NoticeDetail | None:
+        hits = self._hits([notice_id])
+        if not hits:
+            return None
+        texts, budget = [], max_chars
+        for d in self.store.db.execute(
+                "SELECT name, url, status, pages, text FROM documents WHERE notice_id=?"
+                " ORDER BY id", (notice_id,)):
+            text = d["text"] or ""
+            part = text[:max(budget, 0)]
+            budget -= len(part)
+            texts.append({"name": d["name"], "url": d["url"], "status": d["status"],
+                          "pages": d["pages"], "chars": len(text), "text": part,
+                          "truncated": len(part) < len(text)})
+        return NoticeDetail(**hits[0].model_dump(), document_texts=texts)
+
+    def boards(self, place: str | None = None, radius_km: float | None = None) -> list[BoardInfo]:
+        ids = self.boards_for_place(place, radius_km)[0] if place else None
+        out = []
+        for r in self.store.db.execute("SELECT * FROM boards ORDER BY publisher, title"):
+            if ids is not None and r["id"] not in ids:
+                continue
+            place_txt = ", ".join(p for p in (r["obec"], r["kraj"]) if p) or None
+            office = r["title"] if (r["publisher"] or "").startswith("Ministerstvo sprav") \
+                else (r["publisher"] or r["title"])
+            out.append(BoardInfo(office=office or "?", place=place_txt,
+                                 notices=r["notice_count"], status=r["last_status"],
+                                 last_ok_at=r["last_ok_at"], page_url=r["page_url"],
+                                 feed_url=r["feed_url"]))
+        return out

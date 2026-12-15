@@ -1,0 +1,124 @@
+import hashlib
+import shutil
+
+import numpy as np
+import pytest
+
+from uredni_desky.documents import extract, guess_suffix
+from uredni_desky.index import Index, chunk_text
+from uredni_desky.ofn import parse_board
+from uredni_desky.service import NoticeService
+from uredni_desky.store import Store
+
+from .test_ofn_store import feed, notice
+
+
+class HashEmbedder:
+    """Deterministic bag-of-words vectors: enough to test the plumbing without a model."""
+
+    name = "hash-test"
+
+    def _vec(self, text):
+        v = np.zeros(64, dtype=np.float32)
+        for word in text.lower().split():
+            v[int(hashlib.md5(word.encode()).hexdigest(), 16) % 64] += 1
+        n = np.linalg.norm(v)
+        return (v / n if n else v).tolist()
+
+    def embed_documents(self, texts):
+        return [self._vec(t) for t in texts]
+
+    def embed_query(self, text):
+        return self._vec(text)
+
+
+def test_guess_suffix_prefers_bytes_over_names():
+    assert guess_suffix(b"%PDF-1.7", None, "x.doc", "https://a/download.jsp?id=1") == ".pdf"
+    assert guess_suffix(b"\x00\x00", "application/pdf; charset=binary", None, "u") == ".pdf"
+    assert guess_suffix(b"\x00\x00", None, "Vyhlaska.DOCX", "u") == ".docx"
+    assert guess_suffix(b"\x00\x00", None, None, "https://a/f/plan.odt") == ".odt"
+
+
+def test_chunks_overlap_and_cut_on_sentences():
+    text = "Věta jedna je tady. " * 200
+    chunks = chunk_text(text, size=300, overlap=50)
+    assert len(chunks) > 5
+    assert all(len(c) <= 300 for c in chunks)
+    assert all(c.endswith(".") for c in chunks[:-1])
+
+
+@pytest.mark.skipif(not shutil.which("pdftotext"), reason="poppler not installed")
+def test_extracts_text_pdf(tmp_path):
+    pdf = tmp_path / "t.pdf"
+    # minimal one-page PDF with the text "Prodej pozemku"
+    content = b"BT /F1 24 Tf 72 720 Td (Prodej pozemku parc. c. 123) Tj ET"
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R"
+        b" /Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length %d >>stream\n" % len(content) + content + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out, offsets = b"%PDF-1.4\n", []
+    for i, o in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + o + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    out += b"".join(b"%010d 00000 n \n" % off for off in offsets)
+    out += b"trailer << /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF" % (len(objs) + 1, xref)
+    pdf.write_bytes(out)
+    result = extract(pdf, ".pdf", ocr=False)
+    assert "Prodej pozemku" in (result.text or "")
+    assert result.pages == 1
+
+
+@pytest.fixture
+def service(tmp_path):
+    store = Store(tmp_path / "desky.sqlite")
+    store.upsert_boards([
+        {"id": "chrudim", "title": "Úřední deska", "publisher": "Město Chrudim",
+         "feed_url": "https://a/1"},
+        {"id": "blansko", "title": "Úřední deska", "publisher": "Město Blansko",
+         "feed_url": "https://b/1"},
+    ])
+    with store.db:
+        store.db.execute("UPDATE boards SET obec='Chrudim', okres='Chrudim',"
+                         " kraj='Pardubický kraj' WHERE id='chrudim'")
+        store.db.execute("UPDATE boards SET obec='Blansko', okres='Blansko',"
+                         " kraj='Jihomoravský kraj' WHERE id='blansko'")
+    store.sync_board("chrudim", parse_board(feed(
+        notice(1, **{"název": {"cs": "Záměr prodeje pozemku"}}),
+        notice(2, **{"název": {"cs": "Uzavírka silnice II/358"}}),
+    )))
+    store.sync_board("blansko", parse_board(feed(
+        notice(3, **{"název": {"cs": "Záměr prodeje pozemku u školy"}}),
+    )))
+    doc = store.db.execute("SELECT d.id FROM documents d JOIN notices n ON n.id=d.notice_id"
+                           " WHERE n.title LIKE 'Uzavírka%'").fetchone()[0]
+    store.save_document(doc, status="text", text="Objízdná trasa vede přes obec Hrochův Týnec.")
+    Index.build(store, HashEmbedder(), tmp_path / "index")
+    svc = NoticeService(tmp_path)
+    svc.__dict__["index"] = Index.load(tmp_path / "index", HashEmbedder())
+    return svc
+
+
+def test_search_matches_document_text_and_filters_by_place(service):
+    hits, _ = service.search("objízdná trasa Hrochův Týnec")
+    assert hits[0].title == "Uzavírka silnice II/358"
+    assert "Hrochův Týnec" in hits[0].snippet
+
+    hits, pf = service.search("prodej pozemku", place="Pardubický kraj")
+    assert pf.matched_boards == 1
+    assert hits[0].title == "Záměr prodeje pozemku"
+    assert {h.office for h in hits} == {"Město Chrudim"}
+
+    hits, _ = service.search("prodej pozemku", place="okres Blansko")
+    assert [h.title for h in hits] == ["Záměr prodeje pozemku u školy"]
+
+
+def test_notice_detail_includes_document_text(service):
+    hit = service.search("uzavírka")[0][0]
+    detail = service.notice(hit.notice_id)
+    assert detail.document_texts[0]["text"].startswith("Objízdná trasa")

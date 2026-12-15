@@ -1,0 +1,142 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+
+import typer
+
+app = typer.Typer(no_args_is_help=True, add_completion=False)
+
+DATA = Path(os.environ.get("UREDNI_DESKY_DATA", "data"))
+
+
+def _store():
+    from .store import Store
+
+    return Store(DATA / "desky.sqlite")
+
+
+@app.command()
+def boards(refresh_dump: bool = typer.Option(False, help="Download the catalog dump again.")):
+    """List notice boards from the National Open Data Catalog and save them to the store."""
+    from .sources import boards_from_dump, download_dump, save_boards
+
+    dump = DATA / "nkod.trig"
+    if refresh_dump or not dump.exists():
+        typer.echo("Downloading the catalog dump (~200 MB)...")
+        download_dump(dump)
+    found = boards_from_dump(dump)
+    save_boards(found, DATA / "boards.json")
+    store = _store()
+    store.upsert_boards(found)
+    publishers = {b["publisher"] for b in found}
+    typer.echo(f"{len(found)} boards from {len(publishers)} publishers")
+
+
+@app.command()
+def harvest(
+    concurrency: int = 16,
+    board: list[str] = typer.Option(None, help="Only these board IDs."),
+    verbose: bool = False,
+):
+    """Fetch every board's feed and sync notices (new, updated, removed)."""
+    from .harvest import harvest as run
+
+    store = _store()
+    done = 0
+
+    def progress(board_id, status, counts):
+        nonlocal done
+        done += 1
+        if verbose or status != "ok":
+            typer.echo(f"[{done}] {status:12} {board_id} {counts or ''}")
+
+    totals = asyncio.run(run(store, concurrency=concurrency,
+                             only=set(board) if board else None, progress=progress))
+    typer.echo(json.dumps(totals, ensure_ascii=False))
+    typer.echo(json.dumps(store.stats(), ensure_ascii=False))
+
+
+@app.command()
+def documents(
+    limit: int = typer.Option(None, help="Process at most this many pending documents."),
+    concurrency: int = 8,
+    ocr: bool = typer.Option(True, help="OCR scanned PDFs and images with Tesseract."),
+):
+    """Download pending attachments of current notices and extract their text."""
+    from .documents import process_documents
+
+    store = _store()
+    done = 0
+
+    def progress(doc_id, status):
+        nonlocal done
+        done += 1
+        if done % 200 == 0:
+            typer.echo(f"{done} documents...")
+
+    totals = asyncio.run(process_documents(store, limit=limit, concurrency=concurrency, ocr=ocr,
+                                           progress=progress))
+    typer.echo(json.dumps(totals, ensure_ascii=False))
+
+
+@app.command()
+def locate():
+    """Find each office's seat (ARES) and coordinates (RÚIAN) for place filters."""
+    from .places import locate_boards
+
+    typer.echo(json.dumps(locate_boards(_store()), ensure_ascii=False))
+
+
+@app.command()
+def index():
+    """Build the hybrid search index over current notices and their documents' text."""
+    from .embeddings import CachedEmbedder, SentenceTransformerEmbedder
+    from .index import Index
+
+    embedder = CachedEmbedder(SentenceTransformerEmbedder(), DATA / "embeddings.sqlite")
+
+    def progress(done, total):
+        typer.echo(f"embedded {done}/{total}")
+
+    idx = Index.build(_store(), embedder, DATA / "index", progress=progress)
+    typer.echo(f"{len(idx.passages)} passages indexed")
+
+
+@app.command()
+def search(
+    query: str,
+    place: str = typer.Option(None),
+    radius_km: float = typer.Option(None),
+    limit: int = 10,
+):
+    """Try a search from the command line."""
+    from .service import NoticeService
+
+    hits, pf = NoticeService(DATA).search(query, place=place, radius_km=radius_km, limit=limit)
+    if pf:
+        typer.echo(f"place: {pf.model_dump_json()}")
+    for h in hits:
+        typer.echo(f"#{h.notice_id} {h.posted} | {h.office} | {h.title}")
+        if h.snippet:
+            typer.echo(f"    {h.snippet[:200]}")
+
+
+@app.command()
+def serve(http: bool = False, port: int = 8000):
+    """Run the MCP server (stdio by default)."""
+    from .server import run
+
+    run(http=http, port=port)
+
+
+@app.command()
+def stats():
+    """Counts of boards by status, notices and documents."""
+    typer.echo(json.dumps(_store().stats(), ensure_ascii=False, indent=1))
+
+
+def main() -> None:
+    app()
