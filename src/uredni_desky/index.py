@@ -109,7 +109,7 @@ class Index:
 
     def __init__(self, path: Path, embedder: Embedder | None) -> None:
         self.path = path
-        self.db = sqlite3.connect(f"file:{path / 'index.sqlite'}?mode=ro", uri=True,
+        self.db = sqlite3.connect(f"file:{path / 'index.sqlite'}?mode=ro&immutable=1", uri=True,
                                   check_same_thread=False)
         self.lock = threading.Lock()
         self.embedder = embedder

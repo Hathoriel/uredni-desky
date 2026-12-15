@@ -73,15 +73,21 @@ def _norm(text: str | None) -> str:
 
 
 class NoticeService:
-    def __init__(self, data: Path) -> None:
+    def __init__(self, data: Path, readonly: bool | None = None) -> None:
+        """readonly (UREDNI_DESKY_READONLY=1): serve a snapshot without writing to it."""
+        if readonly is None:
+            readonly = os.environ.get("UREDNI_DESKY_READONLY") == "1"
         self.data = data
-        self.store = Store(data / "desky.sqlite")
+        self.readonly = readonly
+        self.store = Store(data / "desky.sqlite", readonly=readonly)
 
     @cached_property
     def embedder(self):
         """None with UREDNI_DESKY_DENSE=0: BM25 only, no 1+ GB model in memory."""
         if os.environ.get("UREDNI_DESKY_DENSE", "1") == "0":
             return None
+        if self.readonly:
+            return SentenceTransformerEmbedder()
         return CachedEmbedder(SentenceTransformerEmbedder(), self.data / "embeddings.sqlite")
 
     @property

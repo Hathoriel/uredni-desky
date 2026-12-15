@@ -111,6 +111,11 @@ def list_boards(place: Place = None, radius_km: Radius = None) -> list[BoardInfo
     return service().boards(place, radius_km)
 
 
+def http_app():
+    """The streamable HTTP app (endpoint /mcp), for hosting next to other apps."""
+    return mcp.streamable_http_app(stateless_http=True, json_response=True, host="0.0.0.0")
+
+
 def run(http: bool = False, port: int = 8000) -> None:
     if http:
         mcp.run("streamable-http", host="127.0.0.1", port=port)

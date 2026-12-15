@@ -207,3 +207,17 @@ def test_swapped_index_is_picked_up_by_a_running_service(tmp_path, service):
     assert svc.index is not first
     assert svc.search("výběrové řízení ředitel")[0][0].title.startswith("Výběrové")
     assert not (tmp_path / "index.new").exists() and not (tmp_path / "index.old").exists()
+
+
+def test_snapshot_serves_read_only(service, tmp_path, monkeypatch):
+    from uredni_desky.update import build_index, snapshot
+
+    build_index(service.store, tmp_path, HashEmbedder())
+    out = tmp_path / "snapshot"
+    assert snapshot(tmp_path, out) > 0
+    monkeypatch.setenv("UREDNI_DESKY_DENSE", "0")
+    svc = NoticeService(out, readonly=True)
+    assert svc.search("Hrochův Týnec")[0][0].title == "Uzavírka silnice II/358"
+    hit = svc.search("Hrochův Týnec")[0][0]
+    assert "Hrochův Týnec" in svc.notice(hit.notice_id, 2000).document_texts[0]["text"]
+    assert sorted(p.name for p in out.iterdir()) == ["desky.sqlite", "index"]  # nothing written

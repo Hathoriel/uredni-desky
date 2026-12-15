@@ -73,6 +73,26 @@ def build_index(store: Store, data: Path, embedder, progress=None) -> dict:
     return {"passages": len(idx), "embedded": len(idx.dense_rows)}
 
 
+SNAPSHOT_FILES = ("desky.sqlite", "index")  # what the server reads
+
+
+def snapshot(data: Path, out: Path) -> int:
+    """A consistent copy of what the server needs, for hosting (call it under lock).
+
+    The store is copied with VACUUM INTO (one transaction, no WAL files, no free pages); the
+    index folder is only ever replaced whole, so a plain copy is consistent. Returns bytes.
+    """
+    from .store import Store
+
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
+    store = Store(data / "desky.sqlite")
+    store.db.execute("VACUUM INTO ?", (str(out / "desky.sqlite"),))
+    store.close()
+    shutil.copytree(data / "index", out / "index")
+    return sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
+
+
 def run_update(data: Path, log: Callable[[str], None] = print,
                documents_limit: int = DOCUMENTS_PER_RUN, ocr_limit: int = OCR_PER_RUN) -> dict:
     from .documents import process_documents

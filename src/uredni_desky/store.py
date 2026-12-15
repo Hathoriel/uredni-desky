@@ -94,7 +94,12 @@ def now() -> str:
 
 
 class Store:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, readonly: bool = False) -> None:
+        if readonly:  # a snapshot nothing writes to (the hosted server): no locks, no migrations
+            self.db = sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True,
+                                      check_same_thread=False)
+            self.db.row_factory = sqlite3.Row
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row

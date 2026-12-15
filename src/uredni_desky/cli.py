@@ -149,6 +149,8 @@ def index():
 def update(
     documents_limit: int = typer.Option(5000, help="Attachments to fetch in this run."),
     ocr_limit: int = typer.Option(300, help="Scans to OCR in this run."),
+    publish_after: bool = typer.Option(False, "--publish",
+                                       help="Then upload a snapshot to the hosted server."),
 ):
     """Scheduled update: boards (weekly), notices, new attachments, OCR, purge, index."""
     from datetime import datetime
@@ -163,6 +165,27 @@ def update(
             run_update(DATA, log, documents_limit=documents_limit, ocr_limit=ocr_limit)
     except Busy as e:
         log(f"skipped: {e}")
+        return
+    if publish_after:
+        publish()
+
+
+@app.command()
+def publish():
+    """Upload a snapshot of the store and index to the hosted server (deploy/push_index.py)."""
+    import subprocess
+
+    from .update import Busy, lock, snapshot
+
+    out = DATA / "snapshot"
+    try:
+        with lock(DATA):
+            size = snapshot(DATA, out)
+    except Busy as e:
+        raise typer.Exit(f"skipped: {e}") from None
+    typer.echo(f"snapshot: {size / 1e6:.0f} MB")
+    push = Path(__file__).resolve().parents[2] / "deploy" / "push_index.py"
+    subprocess.run(["uvx", "--with", "modal", "python", str(push), str(out)], check=True)
 
 
 @app.command()
