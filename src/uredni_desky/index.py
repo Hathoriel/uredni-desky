@@ -18,7 +18,7 @@ import numpy as np
 
 from .embeddings import Embedder
 from .lexical import BM25
-from .store import Store
+from .store import EXCLUDE_SQL, Store
 
 CHUNK_CHARS = 1200
 CHUNK_OVERLAP = 200
@@ -52,12 +52,12 @@ def chunk_text(text: str, size: int = CHUNK_CHARS, overlap: int = CHUNK_OVERLAP)
     return chunks
 
 
-def build_passages(store: Store) -> list[Passage]:
+def build_passages(store: Store, include_personal: bool = False) -> list[Passage]:
     passages: list[Passage] = []
     notices = store.db.execute(
         "SELECT n.id, n.title, n.ref_number, n.agendas, b.publisher, b.title AS board"
         " FROM notices n JOIN boards b ON b.id = n.board_id WHERE n.removed_at IS NULL"
-        " ORDER BY n.id"
+        + ("" if include_personal else EXCLUDE_SQL) + " ORDER BY n.id"
     ).fetchall()
     docs = defaultdict(list)
     for d in store.db.execute(

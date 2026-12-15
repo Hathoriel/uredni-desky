@@ -14,6 +14,7 @@ dependencies = [
     "pydantic>=2.14.4",
     "pyoxigraph>=0.5.14",
     "sentence-transformers>=6.3.0",
+    "truststore>=0.10.5",
     "typer>=0.29.3",
     "uvicorn>=0.57.0",
 ]

@@ -14,7 +14,7 @@ from .embeddings import CachedEmbedder, SentenceTransformerEmbedder
 from .index import Index, Passage
 from .lexical import strip_diacritics
 from .places import distance_km, find_place
-from .store import Store
+from .store import EXCLUDE_SQL, Store
 
 SNIPPET_CHARS = 400
 
@@ -105,16 +105,17 @@ class NoticeService:
                     include_removed: bool) -> set[int] | None:
         if board_ids is None and not posted_after and include_removed:
             return None
-        sql, args = "SELECT id FROM notices WHERE 1=1", []
+        sql = "SELECT n.id FROM notices n JOIN boards b ON b.id = n.board_id WHERE 1=1"
+        sql, args = sql + EXCLUDE_SQL, []
         if not include_removed:
-            sql += " AND removed_at IS NULL"
+            sql += " AND n.removed_at IS NULL"
         if posted_after:
-            sql += " AND posted >= ?"
+            sql += " AND n.posted >= ?"
             args.append(posted_after)
         if board_ids is not None:
             if not board_ids:
                 return set()
-            sql += f" AND board_id IN ({','.join('?' * len(board_ids))})"
+            sql += f" AND n.board_id IN ({','.join('?' * len(board_ids))})"
             args.extend(board_ids)
         return {r[0] for r in self.store.db.execute(sql, args)}
 

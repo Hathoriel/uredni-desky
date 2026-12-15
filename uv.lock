@@ -2071,6 +2071,7 @@ dependencies = [
     { name = "pydantic" },
     { name = "pyoxigraph" },
     { name = "sentence-transformers" },
+    { name = "truststore" },
     { name = "typer" },
     { name = "uvicorn" },
 ]
@@ -2091,6 +2092,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.14.4" },
     { name = "pyoxigraph", specifier = ">=0.5.14" },
     { name = "sentence-transformers", specifier = ">=6.3.0" },
+    { name = "truststore", specifier = ">=0.10.5" },
     { name = "typer", specifier = ">=0.29.3" },
     { name = "uvicorn", specifier = ">=0.57.0" },
 ]

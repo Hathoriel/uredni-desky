@@ -119,13 +119,36 @@ def parse_notice(raw: dict) -> Notice | None:
     )
 
 
+# One vendor exports the OFN structure with English keys; map them onto the norm's names.
+_ENGLISH = {"Information": "informace", "Name": "název", "Url": "url", "Iri": "iri",
+            "PublishedFrom": "vyvěšení", "PublishedTo": "relevantní_do", "Documents": "dokument",
+            "Operator": "provozovatel", "IC": "ičo", "Page": "stránka", "Date": "datum",
+            "DateTime": "datum_a_čas", "Type": "typ", "Context": "@context",
+            "ReferenceNumber": "číslo_jednací"}
+
+
+def _czech_keys(value: Any) -> Any:
+    if isinstance(value, dict):
+        out = {_ENGLISH.get(k, k): _czech_keys(v) for k, v in value.items()}
+        if "Category" in value and "agenda" not in out:
+            out["agenda"] = [{"název": _czech_keys(value["Category"])}]
+        return out
+    if isinstance(value, list):
+        return [_czech_keys(v) for v in value]
+    return value
+
+
 def parse_board(payload: Any) -> Board:
+    if isinstance(payload, dict) and "Information" in payload:
+        payload = _czech_keys(payload)
     if isinstance(payload, list):  # a few feeds wrap the board in a JSON-LD @graph-like list
         payload = next((p for p in payload if isinstance(p, dict) and "informace" in p), None)
     if isinstance(payload, dict) and "@graph" in payload and "informace" not in payload:
         payload = next((p for p in _as_list(payload["@graph"])
                         if isinstance(p, dict) and "informace" in p), payload)
-    if not isinstance(payload, dict) or "informace" not in payload:
+    if not isinstance(payload, dict):
+        raise NotABoard("not a JSON object")
+    if "informace" not in payload and payload.get("typ") != "Úřední deska":
         raise NotABoard("no 'informace' list")
     notices: dict[str, Notice] = {}
     for raw in _as_list(payload.get("informace")):

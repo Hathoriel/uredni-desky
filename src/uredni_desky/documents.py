@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .sources import USER_AGENT
+from .http import client
 from .store import Store
 
 MAX_BYTES = 40_000_000
@@ -48,14 +48,16 @@ IMAGE_TYPES = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
 
 @dataclass
 class Extracted:
-    status: str  # text | ocr | empty | skipped | failed
+    status: str  # text | ocr | scan (needs OCR) | empty | skipped | failed
     text: str | None = None
     pages: int | None = None
     error: str | None = None
 
 
 def _run(args: list[str], timeout: int = 180) -> str:
-    out = subprocess.run(args, capture_output=True, timeout=timeout, check=True)
+    # Tesseract would start a thread per core for every page; parallelism comes from workers.
+    env = {**os.environ, "OMP_THREAD_LIMIT": "1"}
+    out = subprocess.run(args, capture_output=True, timeout=timeout, check=True, env=env)
     return out.stdout.decode("utf-8", errors="replace")
 
 
@@ -93,7 +95,9 @@ def extract(path: Path, suffix: str, ocr: bool = True) -> Extracted:
             text = _clean(_run(["pdftotext", "-enc", "UTF-8", str(path), "-"]))
             if pages and len(text) >= SCAN_CHARS_PER_PAGE * pages:
                 return Extracted("text", text, pages)
-            if ocr and pages and shutil.which("tesseract"):
+            if pages and not ocr:  # a scan: keep what text there is, OCR in a later pass
+                return Extracted("scan", text or None, pages)
+            if pages and shutil.which("tesseract"):
                 ocr_text = _clean(_ocr_pdf(path, pages))
                 if len(ocr_text) > len(text):
                     return Extracted("ocr", ocr_text, pages)
@@ -101,7 +105,9 @@ def extract(path: Path, suffix: str, ocr: bool = True) -> Extracted:
         if suffix in WORD_TYPES and shutil.which("textutil"):
             text = _clean(_run(["textutil", "-convert", "txt", "-stdout", str(path)]))
             return Extracted("text" if text else "empty", text or None)
-        if suffix in IMAGE_TYPES and ocr and shutil.which("tesseract"):
+        if suffix in IMAGE_TYPES and not ocr:
+            return Extracted("scan", pages=1)
+        if suffix in IMAGE_TYPES and shutil.which("tesseract"):
             text = _clean(_run(_tesseract(path)))
             return Extracted("ocr" if text else "empty", text or None, 1)
         if suffix in {".txt", ".html", ".htm"}:
@@ -150,15 +156,20 @@ async def process_documents(
     per_host: int = 2,
     workers: int | None = None,
     ocr: bool = True,
+    include_personal: bool = False,
+    ocr_pass: bool = False,
     progress: Callable[[int, str], None] | None = None,
 ) -> dict:
-    docs = store.pending_documents(limit)
+    """First pass (ocr=False): every pending document, scans only marked. OCR pass
+    (ocr_pass=True): fetch the marked scans again and read them with Tesseract."""
+    docs = store.pending_documents(limit, include_personal,
+                                   status="scan" if ocr_pass else "pending")
+    ocr = ocr or ocr_pass
     totals: dict[str, int] = defaultdict(int)
     hosts: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(per_host))
     overall = asyncio.Semaphore(concurrency)
-    cpu = asyncio.Semaphore(workers or max(2, (os.cpu_count() or 4) - 2))
-    async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(90, connect=20),
-                                 headers={"user-agent": USER_AGENT}) as http:
+    cpu = asyncio.Semaphore(workers or max(2, (os.cpu_count() or 4) - 1))
+    async with client(concurrency * 2) as http:
 
         async def one(doc) -> None:
             host = urlsplit(doc["url"]).netloc

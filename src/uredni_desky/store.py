@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS documents (
     notice_id INTEGER NOT NULL REFERENCES notices(id),
     url TEXT NOT NULL,
     name TEXT,
-    status TEXT NOT NULL DEFAULT 'pending',  -- pending | text | ocr | empty | skipped | failed
+    status TEXT NOT NULL DEFAULT 'pending',  -- pending | text | ocr | scan | empty | skipped | failed
     content_type TEXT,
     bytes INTEGER,
     pages INTEGER,
@@ -76,6 +76,15 @@ CREATE TABLE IF NOT EXISTS lookups (
     PRIMARY KEY (kind, key)
 );
 """
+
+
+# Courts and prosecutors (all published under the Ministry of Justice) post mostly service of
+# documents to named people: insolvency, probate, judgments. Indexing them would make a people
+# search engine out of public notices, so their documents are not fetched and their notices
+# are left out of search unless asked for.
+PERSONAL_DATA_PUBLISHERS = ("Ministerstvo spravedlnosti",)
+EXCLUDE_SQL = " AND COALESCE(b.publisher, '') NOT IN ({})".format(
+    ",".join(f"'{p}'" for p in PERSONAL_DATA_PUBLISHERS))
 
 
 def now() -> str:
@@ -178,15 +187,18 @@ class Store:
 
     # --- documents --------------------------------------------------------------------------
 
-    def pending_documents(self, limit: int | None = None) -> list[sqlite3.Row]:
+    def pending_documents(self, limit: int | None = None, include_personal: bool = False,
+                          status: str = "pending") -> list[sqlite3.Row]:
         sql = (
             "SELECT d.id, d.url, d.name, n.board_id FROM documents d JOIN notices n"
-            " ON n.id = d.notice_id WHERE d.status='pending' AND n.removed_at IS NULL"
-            " ORDER BY n.posted DESC, d.id"
+            " ON n.id = d.notice_id JOIN boards b ON b.id = n.board_id"
+            " WHERE d.status=? AND n.removed_at IS NULL"
+            + ("" if include_personal else EXCLUDE_SQL)
+            + " ORDER BY n.posted DESC, d.id"
         )
         if limit:
             sql += f" LIMIT {int(limit)}"
-        return self.db.execute(sql).fetchall()
+        return self.db.execute(sql, (status,)).fetchall()
 
     def save_document(self, doc_id: int, **fields) -> None:
         fields["fetched_at"] = now()

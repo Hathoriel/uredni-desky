@@ -39,6 +39,8 @@ def boards(refresh_dump: bool = typer.Option(False, help="Download the catalog d
 def harvest(
     concurrency: int = 16,
     board: list[str] = typer.Option(None, help="Only these board IDs."),
+    courts: bool = typer.Option(False, help="Also courts' and prosecutors' boards "
+                                            "(mostly personal data)."),
     verbose: bool = False,
 ):
     """Fetch every board's feed and sync notices (new, updated, removed)."""
@@ -54,7 +56,8 @@ def harvest(
             typer.echo(f"[{done}] {status:12} {board_id} {counts or ''}")
 
     totals = asyncio.run(run(store, concurrency=concurrency,
-                             only=set(board) if board else None, progress=progress))
+                             only=set(board) if board else None, include_personal=courts,
+                             progress=progress))
     typer.echo(json.dumps(totals, ensure_ascii=False))
     typer.echo(json.dumps(store.stats(), ensure_ascii=False))
 
@@ -63,7 +66,11 @@ def harvest(
 def documents(
     limit: int = typer.Option(None, help="Process at most this many pending documents."),
     concurrency: int = 8,
-    ocr: bool = typer.Option(True, help="OCR scanned PDFs and images with Tesseract."),
+    ocr: bool = typer.Option(False, help="OCR scans right away (slow). By default scans are "
+                                         "only marked for the --ocr-pass."),
+    ocr_pass: bool = typer.Option(False, help="OCR the documents marked as scans."),
+    courts: bool = typer.Option(False, help="Also courts' and prosecutors' documents "
+                                            "(mostly personal data)."),
 ):
     """Download pending attachments of current notices and extract their text."""
     from .documents import process_documents
@@ -78,6 +85,7 @@ def documents(
             typer.echo(f"{done} documents...")
 
     totals = asyncio.run(process_documents(store, limit=limit, concurrency=concurrency, ocr=ocr,
+                                           include_personal=courts, ocr_pass=ocr_pass,
                                            progress=progress))
     typer.echo(json.dumps(totals, ensure_ascii=False))
 

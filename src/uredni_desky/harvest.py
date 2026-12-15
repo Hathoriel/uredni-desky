@@ -14,16 +14,20 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .http import client
 from .ofn import NotABoard, parse_board
-from .sources import USER_AGENT
-from .store import Store, now
+from .store import PERSONAL_DATA_PUBLISHERS, Store, now
 
 MAX_FEED_BYTES = 50_000_000
 
 
 def _decode(content: bytes):
-    text = content.decode("utf-8-sig", errors="replace")
-    return json.loads(text)
+    """Lenient JSON: raw control characters inside strings, junk before the document."""
+    text = content.decode("utf-8-sig", errors="replace").strip()
+    starts = [i for i in (text.find("{"), text.find("[")) if i != -1]
+    if starts and 0 < min(starts) < 64:
+        text = text[min(starts):]
+    return json.loads(text, strict=False)
 
 
 async def fetch_board(http: httpx.AsyncClient, url: str):
@@ -44,17 +48,16 @@ async def harvest(
     concurrency: int = 16,
     per_host: int = 2,
     only: set[str] | None = None,
+    include_personal: bool = False,
     progress: Callable[[str, str, dict | None], None] | None = None,
 ) -> dict:
-    boards = [b for b in store.boards() if only is None or b["id"] in only]
+    boards = [b for b in store.boards() if (only is None or b["id"] in only)
+              and (include_personal or b["publisher"] not in PERSONAL_DATA_PUBLISHERS)]
     total = defaultdict(int)
     hosts: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(per_host))
     overall = asyncio.Semaphore(concurrency)
     seen_at = now()
-    timeout = httpx.Timeout(60, connect=20)
-    limits = httpx.Limits(max_connections=concurrency * 2)
-    async with httpx.AsyncClient(follow_redirects=True, timeout=timeout, limits=limits,
-                                 headers={"user-agent": USER_AGENT}) as http:
+    async with client(concurrency * 2) as http:
 
         async def one(board) -> None:
             host = urlsplit(board["feed_url"]).netloc

@@ -82,3 +82,35 @@ def test_sync_tracks_removed_and_returning_notices(tmp_path):
     assert store.stats()["notices_current"] == 2
     # documents are attached once per notice, not duplicated by re-syncs
     assert store.db.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 2
+
+
+def test_english_keyed_vendor_feed():
+    board = parse_board({
+        "Context": "https://ofn.gov.cz/úřední-desky/2021-07-20/kontexty/úřední-deska.jsonld",
+        "Operator": {"Type": "Osoba", "IC": "00284301"},
+        "Information": [{
+            "Url": "https://deska.example.cz/Detail/1",
+            "Name": {"cs": "Rozpočet"},
+            "Category": {"cs": "Ostatní"},
+            "PublishedFrom": {"Date": "2026-10-15"},
+            "PublishedTo": {"Date": "2026-10-30"},
+            "Documents": [{"Name": {"cs": "r.pdf"}, "Url": "https://deska.example.cz/d/1"}],
+        }],
+    })
+    n = board.notices[0]
+    assert board.operator_ico == "00284301"
+    assert (n.title, n.posted, n.relevant_until) == ("Rozpočet", date(2026, 10, 15),
+                                                      date(2026, 10, 30))
+    assert n.agendas == ("Ostatní",)
+    assert n.documents[0].url == "https://deska.example.cz/d/1"
+
+
+def test_empty_board_is_a_board():
+    assert parse_board({"typ": "Úřední deska", "stránka": "https://x"}).notices == []
+
+
+def test_lenient_json():
+    from uredni_desky.harvest import _decode
+
+    assert _decode(b'2026-12-14{"a": "line\nbreak"}')["a"] == "line\nbreak"
+    assert _decode(b'\xef\xbb\xbf[1]') == [1]
