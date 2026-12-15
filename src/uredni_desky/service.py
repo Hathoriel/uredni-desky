@@ -94,10 +94,12 @@ class NoticeService:
             return ids, PlaceFilter(name=place, matched_boards=len(ids), radius_km=radius_km,
                                     centre=centre, other_candidates=candidates[1:6])
         want = _norm(re.sub(r"^(okres|kraj|obec|město|mesto)\s+", "", place.strip(), flags=re.I))
+        # whole words only: "Plzeň" is the city, not "Plzeňský kraj" or the "Plzeň-jih" district
+        pattern = re.compile(rf"(?<![\w-]){re.escape(want)}(?![\w-])") if want else None
         ids = set()
         for r in rows:
             fields = [r["obec"], r["okres"], r["kraj"], r["title"], r["publisher"]]
-            if any(want and want in _norm(f) for f in fields):
+            if pattern and any(pattern.search(_norm(f)) for f in fields):
                 ids.add(r["id"])
         return ids, PlaceFilter(name=place, matched_boards=len(ids))
 

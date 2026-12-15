@@ -3,14 +3,14 @@
  {"q": "elektronická dražba nemovitosti", "place": "Prostějov", "kind": "lexical", "target": "https://www.prostejov.eu/zdroj/uredni-deska/informace/308429"},
  {"q": "podpora pro včelaře na Karlovarsku", "kind": "semantic", "target": "https://data.kr-karlovarsky.cz/zdroj/úřední-deska/informace/program-na-podporu-vcelarstvi-3"},
  {"q": "povolení stavby chaty v Lošově", "kind": "lexical", "target": "https://edeska1.olomouc.eu/eDeska/eDeskaDetail.jsp?detailId=1198850"},
- {"q": "pronájem části silnice v Holešovicích", "kind": "semantic", "target": "https://data.praha.eu/zdroj/uredni-deska/6000006%236%2313567"},
+ {"q": "pronájem části silnice na parcele 2233 v Holešovicích", "kind": "semantic", "target": "https://data.praha.eu/zdroj/uredni-deska/6000006%236%2313567"},
  {"q": "čistírna odpadních vod Štětkovice", "kind": "lexical", "target": "https://www.mesto-sedlcany.cz/zdroj/uredni-deska/informace/308734"},
  {"q": "stavba kabelu vysokého napětí", "place": "Jablonec nad Nisou", "kind": "semantic", "target": "https://www.mestojablonec.cz/uredni-deska?id=24215"},
  {"q": "hledají ředitele úřadu rozvoje území pro Plzeňský kraj", "kind": "semantic", "target": "https://mmr.gov.cz/cs/ministerstvo/urad/uredni-deska/oznameni-o-vyhlaseni-vyberoveho-rizeni-na-pra-(16)"},
  {"q": "silnice III/29912 Věkoše prodloužení rozhodnutí", "kind": "lexical", "target": "https://edeska.mmhk.cz/eDeska/eDeskaDetail.jsp?detailId=121499"},
  {"q": "kde v Praze se nesmí kouřit u škol", "kind": "semantic", "target": "https://data.praha.eu/zdroj/uredni-deska/6000003%23MHMPAWO0A020%23MHMP101TT2E8%230"},
  {"q": "úprava provozu v ulici Seidlova na Kamýku", "kind": "lexical", "target": "https://www.praha12.cz/navrh-opatreni-obecne-povahy-stanoveni-mup-na-poz-kom-seidlova-v-praze-12-kamyku/d-121964"},
- {"q": "rozpočet města na příští rok", "place": "Plzeň", "kind": "semantic", "target": "https://urednideska.plzen.eu/umo2/vlastni/detail/144422"},
+ {"q": "návrh rozpočtu města na příští rok", "place": "Plzeň", "kind": "semantic", "target": "https://urednideska.plzen.eu/mmp/vlastni/detail/302331", "also": ["https://urednideska.plzen.eu/umo6/cizi/detail/10300"]},
  {"q": "zrušená odstávka elektřiny Nová Ulice", "kind": "semantic", "target": "https://edeska1.olomouc.eu/eDeska/eDeskaDetail.jsp?detailId=1198813"},
  {"q": "pronájem nebytového prostoru v Brtnické ulici", "place": "Jihlava", "kind": "lexical", "target": "https://portalobcana.jihlava.cz/wab/zdroj/úřední-deska/informace/1157-2284"},
  {"q": "CETIN povolení stavby k.ú. Suchý", "kind": "lexical", "target": "https://www.boskovice.cz/4840674"},
@@ -29,5 +29,6 @@
  {"q": "pronájem nebytového prostoru na Západní ulici", "place": "Karlovy Vary", "kind": "lexical", "target": "https://mmkv.cz/node/162549"},
  {"q": "nové dopravní značky v ulicích Tyršova a Na Parkáně", "kind": "lexical", "target": "https://www.mesto-beroun.cz/ofn/úřední-deska/ofn62022b6cc2969/24001"},
  {"q": "nezaplacené hroby na hřbitově, výzva nájemcům", "place": "Sušice", "kind": "semantic", "target": "https://www.mestosusice.cz/mususice/user/2026/Hroby.pdf"},
- {"q": "kolik stojí poskytnutí osobních údajů podle GDPR", "place": "Vítkov", "kind": "semantic", "target": "https://www.vitkov.info/ofn/úřední-deska/ofn61fba82aaebf0/5578"}
+ {"q": "kolik stojí poskytnutí osobních údajů podle GDPR", "place": "Vítkov", "kind": "semantic", "target": "https://www.vitkov.info/ofn/úřední-deska/ofn61fba82aaebf0/5578"},
+ {"q": "rozpočet městského obvodu Slovany na rok 2027", "place": "Plzeň", "kind": "lexical", "target": "https://urednideska.plzen.eu/umo2/vlastni/detail/144422"}
 ]

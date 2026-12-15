@@ -19,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .abbreviations import expand
 from .embeddings import Embedder
 from .lexical import BM25
 from .store import EXCLUDE_SQL, Store
@@ -72,7 +73,7 @@ def build_passages(store: Store, include_personal: bool = False) -> list[Passage
         agendas = ", ".join(json.loads(n["agendas"] or "[]"))
         own_docs = docs.get(n["id"], [])
         lead = re.sub(r"\s+", " ", own_docs[0]["text"])[:HEADER_DOC_CHARS] if own_docs else ""
-        header = " | ".join(p for p in [n["title"], n["publisher"] or n["board"], agendas,
+        header = " | ".join(p for p in [expand(n["title"]), n["publisher"] or n["board"], agendas,
                                         n["ref_number"], lead] if p)
         passages.append(Passage(n["id"], "header", None, header))
         for d in own_docs:
@@ -129,6 +130,7 @@ class Index:
         """Ranked notices as (notice_id, score, best passage).
 
         mode: hybrid (default), dense or lexical; the last two are for evaluation."""
+        query = expand(query)
         mask = None
         if allowed is not None:
             mask = np.fromiter((p.notice_id in allowed for p in self.passages), dtype=bool,

@@ -133,3 +133,12 @@ def test_only_headers_are_embedded_and_modes_differ(service):
     lexical = index.search("Hrochův Týnec", mode="lexical")
     assert lexical and lexical[0][2].kind in {"header", "chunk"}
     assert all(p.kind == "header" for _, _, p in index.search("pozemek", mode="dense"))
+
+
+def test_abbreviations_are_spelled_out():
+    from uredni_desky.abbreviations import expand
+
+    assert "čistírna odpadních vod" in expand("JES „ČOV Štětkovice, čp. 10“")
+    assert "číslo popisné" in expand("ČOV Štětkovice, čp. 10")
+    assert "vysoké napětí" in expand("stavba kabelového vedení VN v p.p.č. 518")
+    assert expand("Konvent a kavárna") == "Konvent a kavárna"  # no "VN"/"NN" inside words
