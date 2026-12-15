@@ -61,7 +61,7 @@ async def harvest(
 
         async def one(board) -> None:
             host = urlsplit(board["feed_url"]).netloc
-            async with overall, hosts[host]:
+            async with hosts[host], overall:
                 try:
                     status, parsed, error = await fetch_board(http, board["feed_url"])
                 except (httpx.HTTPError, OSError) as e:

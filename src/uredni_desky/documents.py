@@ -176,7 +176,7 @@ async def process_documents(
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "doc"
                 try:
-                    async with overall, hosts[host], http.stream("GET", doc["url"]) as r:
+                    async with hosts[host], overall, http.stream("GET", doc["url"]) as r:
                         if r.status_code >= 400:
                             raise _Fail(f"HTTP {r.status_code}")
                         size = 0

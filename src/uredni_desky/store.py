@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .ofn import Board
+from .personal import is_personal
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS boards (
@@ -49,6 +50,7 @@ CREATE TABLE IF NOT EXISTS notices (
     first_seen TEXT NOT NULL,
     last_seen TEXT NOT NULL,
     removed_at TEXT,
+    personal INTEGER NOT NULL DEFAULT 0,  -- addressed to a named person (see personal.py)
     UNIQUE (board_id, key)
 );
 CREATE INDEX IF NOT EXISTS notices_board ON notices(board_id, removed_at);
@@ -83,7 +85,7 @@ CREATE TABLE IF NOT EXISTS lookups (
 # search engine out of public notices, so their documents are not fetched and their notices
 # are left out of search unless asked for.
 PERSONAL_DATA_PUBLISHERS = ("Ministerstvo spravedlnosti",)
-EXCLUDE_SQL = " AND COALESCE(b.publisher, '') NOT IN ({})".format(
+EXCLUDE_SQL = " AND COALESCE(b.publisher, '') NOT IN ({}) AND n.personal = 0".format(
     ",".join(f"'{p}'" for p in PERSONAL_DATA_PUBLISHERS))
 
 
@@ -99,6 +101,25 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(notices)")}
+        if "personal" not in cols:
+            with self.db:
+                self.db.execute("ALTER TABLE notices ADD COLUMN personal INTEGER NOT NULL DEFAULT 0")
+            self.reclassify()
+
+    def reclassify(self) -> int:
+        rows = self.db.execute("SELECT id, title FROM notices").fetchall()
+        flags = [(int(is_personal(r["title"])), r["id"]) for r in rows]
+        with self.db:
+            self.db.executemany("UPDATE notices SET personal=? WHERE id=?", flags)
+            # documents of personal notices fetched before they were recognised: drop the text
+            self.db.execute(
+                "UPDATE documents SET text=NULL, status='skipped', error='personal notice'"
+                " WHERE text IS NOT NULL AND notice_id IN (SELECT id FROM notices WHERE personal=1)")
+        return sum(f for f, _ in flags)
 
     def close(self) -> None:
         self.db.close()
@@ -147,13 +168,13 @@ class Store:
                 row = existing.get(n.key)
                 values = (
                     n.iri, n.url, n.title, _iso(n.posted), _iso(n.relevant_until), n.ref_number,
-                    json.dumps(list(n.agendas), ensure_ascii=False),
+                    json.dumps(list(n.agendas), ensure_ascii=False), int(is_personal(n.title)),
                 )
                 if row is None:
                     cur = self.db.execute(
                         "INSERT INTO notices (board_id, key, iri, url, title, posted,"
-                        " relevant_until, ref_number, agendas, first_seen, last_seen)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        " relevant_until, ref_number, agendas, personal, first_seen, last_seen)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (board_id, n.key, *values, seen_at, seen_at),
                     )
                     notice_id = cur.lastrowid
@@ -162,7 +183,8 @@ class Store:
                     notice_id = row["id"]
                     self.db.execute(
                         "UPDATE notices SET iri=?, url=?, title=?, posted=?, relevant_until=?,"
-                        " ref_number=?, agendas=?, last_seen=?, removed_at=NULL WHERE id=?",
+                        " ref_number=?, agendas=?, personal=?, last_seen=?, removed_at=NULL"
+                        " WHERE id=?",
                         (*values, seen_at, notice_id),
                     )
                     counts["returned" if row["removed_at"] else "updated"] += 1

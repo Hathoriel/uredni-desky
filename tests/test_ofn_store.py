@@ -114,3 +114,40 @@ def test_lenient_json():
 
     assert _decode(b'2026-12-14{"a": "line\nbreak"}')["a"] == "line\nbreak"
     assert _decode(b'\xef\xbb\xbf[1]') == [1]
+
+
+@pytest.mark.parametrize("title, personal", [
+    ("NOVÁK JAN, roz. NOVÁK - sdělení", True),
+    ("Veřejná vyhláška - oznámení o uložení písemnosti pro: X Y, nar. 30.09.1967", True),
+    ("Oznámení ze dne 4. 9. 2019 o možnosti převzít písemnost", True),
+    ("Doručení veřejnou vyhláškou - č.j. UPCR-OT-2022/429985", True),
+    ("Veřejná vyhláška V-10947/2026-405 Vyrozumění o provedení vkladu Kučerová", True),
+    ("Záměr prodeje pozemku parc. č. 123 v k.ú. Lošov", False),
+    ("SDĚLENÍ o udělení oprávnění k využívání čísel", False),
+    ("Veřejná vyhláška - oznámení o návrhu opatření obecné povahy", False),
+])
+def test_personal_notices(title, personal):
+    from uredni_desky.personal import is_personal
+
+    assert is_personal(title) is personal
+
+
+def test_personal_notices_are_flagged_on_sync(tmp_path):
+    store = Store(tmp_path / "t.sqlite")
+    store.upsert_boards([{"id": "b1", "feed_url": "https://example.cz/opendata"}])
+    store.sync_board("b1", parse_board(feed(
+        notice(1, **{"název": {"cs": "NOVÁK JAN, roz. NOVÁK - výzva"}}), notice(2))))
+    flags = dict(store.db.execute("SELECT title, personal FROM notices").fetchall())
+    assert flags == {"NOVÁK JAN, roz. NOVÁK - výzva": 1, "Oznámení 2": 0}
+    assert store.pending_documents() and all(
+        r["url"].endswith("/2.pdf") for r in store.pending_documents())
+
+
+def test_valid_ico():
+    from uredni_desky.places import valid_ico
+
+    assert valid_ico("00270211") == "00270211"  # Město Chrudim
+    assert valid_ico("64581") == "00064581"  # Hlavní město Praha, zero-padded
+    assert valid_ico("12345678") is None
+    assert valid_ico("XXXXX") is None
+    assert valid_ico("00270212") is None  # wrong check digit

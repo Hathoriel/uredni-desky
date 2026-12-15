@@ -51,16 +51,29 @@ def _centre(geometry: dict) -> tuple[float, float] | None:
     return (sum(p[1] for p in points) / len(points), sum(p[0] for p in points) / len(points))
 
 
+def valid_ico(ico: str | None) -> str | None:
+    """An IČO with a correct check digit, zero-padded; feeds also carry '12345678' or 'XXXXX'."""
+    digits = (ico or "").strip().zfill(8)
+    if not (digits.isdigit() and len(digits) == 8) or digits == "00000000":
+        return None
+    total = sum(int(d) * w for d, w in zip(digits[:7], range(8, 1, -1), strict=True))
+    check = (11 - total % 11) % 10
+    return digits if check == int(digits[7]) and digits != "12345678" else None
+
+
 def locate_boards(store: Store, pause: float = 0.2) -> dict:
     """Fill obec/okres/kraj/lat/lon for boards that have an IČO and no location yet."""
-    rows = store.db.execute(
-        "SELECT id, COALESCE(operator_ico, publisher_ico) AS ico FROM boards"
-        " WHERE lat IS NULL AND COALESCE(operator_ico, publisher_ico) IS NOT NULL"
-    ).fetchall()
-    counts = {"located": 0, "no_seat": 0, "error": 0}
+    rows = [
+        (r["id"], valid_ico(r["operator_ico"]) or valid_ico(r["publisher_ico"]))
+        for r in store.db.execute(
+            "SELECT id, operator_ico, publisher_ico FROM boards WHERE lat IS NULL")
+    ]
+    counts = {"located": 0, "no_seat": 0, "no_ico": 0, "error": 0}
     with httpx.Client(timeout=30, headers={"user-agent": USER_AGENT}) as http:
-        for row in rows:
-            ico = row["ico"].strip().zfill(8)
+        for board_id, ico in rows:
+            if ico is None:
+                counts["no_ico"] += 1
+                continue
             seat = _cached(store, "ares", ico)
             if seat is None:
                 try:
@@ -83,7 +96,7 @@ def locate_boards(store: Store, pause: float = 0.2) -> dict:
                 store.db.execute(
                     "UPDATE boards SET obec=?, okres=?, kraj=?, lat=?, lon=? WHERE id=?",
                     (seat.get("nazevObce"), seat.get("nazevOkresu") or seat.get("nazevObce"),
-                     seat.get("nazevKraje"), seat.get("lat"), seat.get("lon"), row["id"]),
+                     seat.get("nazevKraje"), seat.get("lat"), seat.get("lon"), board_id),
                 )
             counts["located"] += 1
     return counts
