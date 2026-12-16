@@ -116,6 +116,8 @@ class Store:
             for col in ("etag", "last_modified"):  # HTTP validators of the last full fetch
                 if col not in board_cols:
                     self.db.execute(f"ALTER TABLE boards ADD COLUMN {col} TEXT")
+            if "format" not in board_cols:  # ofn, or a web board format (webboards.py)
+                self.db.execute("ALTER TABLE boards ADD COLUMN format TEXT NOT NULL DEFAULT 'ofn'")
         doc_cols = {r[1] for r in self.db.execute("PRAGMA table_info(documents)")}
         if "text_z" not in doc_cols:  # zlib text of documents whose notice came down
             with self.db:
@@ -144,18 +146,28 @@ class Store:
 
     def upsert_boards(self, boards: Iterable[dict]) -> int:
         rows = [
-            (b["id"], b.get("title"), b.get("publisher"), b.get("publisher_ico"), b["feed_url"])
+            (b["id"], b.get("title"), b.get("publisher"), b.get("publisher_ico"), b["feed_url"],
+             b.get("format", "ofn"), b.get("page_url"))
             for b in boards
         ]
         with self.db:
             self.db.executemany(
-                "INSERT INTO boards (id, title, publisher, publisher_ico, feed_url)"
-                " VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,"
-                " publisher=excluded.publisher, publisher_ico=excluded.publisher_ico,"
-                " feed_url=excluded.feed_url",
+                "INSERT INTO boards (id, title, publisher, publisher_ico, feed_url, format,"
+                " page_url) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET"
+                " title=excluded.title, publisher=excluded.publisher,"
+                " publisher_ico=excluded.publisher_ico, feed_url=excluded.feed_url,"
+                " format=excluded.format, page_url=COALESCE(excluded.page_url, page_url)",
                 rows,
             )
         return len(rows)
+
+    def detailed_keys(self, board_id: str, retry_days: int = 7) -> set[str]:
+        """Notices of a web board whose detail page needs no (more) visits: they have
+        attachments, or a week of tries found none (some notices are plain text)."""
+        return {r[0] for r in self.db.execute(
+            "SELECT key FROM notices n WHERE board_id=? AND (EXISTS (SELECT 1 FROM documents d"
+            " WHERE d.notice_id=n.id) OR first_seen < strftime('%Y-%m-%dT%H:%M:%S', 'now', ?))",
+            (board_id, f"-{retry_days} days"))}
 
     def boards(self) -> list[sqlite3.Row]:
         return self.db.execute("SELECT * FROM boards ORDER BY id").fetchall()

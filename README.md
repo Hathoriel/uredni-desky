@@ -12,9 +12,18 @@ storage near Karviná", and it searches the notices and the text of their attach
 
 1. **Boards** (`uredni-desky boards`): every dataset in the National Open Data Catalog
    (data.gov.cz) that conforms to the OFN or is titled "úřední deska".
+   **Municipal websites** (`discover`): most of the ~6 250 municipalities publish their board
+   only on their website. Their websites come from Wikidata (the register of public
+   authorities has none); each site is opened, the "úřední deska" link followed and the
+   software behind the board recognised. Boards in a format we read are added: Galileo
+   (two generations), vismo, and RSS/Atom feeds (Antee and others). Older vismo sites
+   answer automated visits with a "click here" page; that is a request to stay away, so they
+   are listed but not read. Discovery reruns every 30 days.
 2. **Harvest** (`harvest`): fetches each board's feed, adds new notices, updates changed ones
    and marks the ones taken down (`removed_at`). Feeds from one server are fetched two at a
-   time. Certificates are verified through the OS trust store (`truststore`), which repairs
+   time. Web boards are read from their list page (and further pages); a notice's
+   attachments come from its detail page, opened once when the notice first appears, without
+   the site's header, menus, sidebars and footer. Certificates are verified through the OS trust store (`truststore`), which repairs
    the incomplete certificate chains many public servers send.
 3. **Places** (`locate`): each office's seat from ARES (business register) and its
    coordinates from RÚIAN (ČÚZK), for "in district X" and "within N km of Y" filters.

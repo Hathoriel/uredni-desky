@@ -130,6 +130,43 @@ def locate():
 
 
 @app.command()
+def discover(
+    limit: int = typer.Option(None, help="Probe only this many municipalities (a sample)."),
+    concurrency: int = 32,
+    probe: bool = typer.Option(True, help="Probe the websites; --no-probe only registers the"
+                               " boards from the last data/discovered.json."),
+):
+    """Find municipal boards outside the catalog: websites from Wikidata, board link, software."""
+    import random
+    from collections import Counter
+
+    from .discover import discover as run
+    from .discover import load_municipalities, run_discovery, web_boards
+
+    store = _store()
+    if not probe:
+        from .discover import covered_icos
+
+        results = json.loads((DATA / "discovered.json").read_text())
+        covered = covered_icos(store)
+        for r in results:
+            r["covered"] = r.get("ico") in covered
+        boards = web_boards(results)
+        store.upsert_boards(boards)
+        typer.echo(f"{len(boards)} web boards registered: "
+                   + json.dumps(Counter(b["format"] for b in boards)))
+        return
+    if limit:  # a sample: report only, register nothing (it would look like full coverage)
+        municipalities = random.Random(7).sample(load_municipalities(), limit)
+        results = asyncio.run(run(municipalities, concurrency=concurrency))
+        found = [r for r in results if r.get("board_url")]
+        typer.echo(f"board found: {len(found)}/{len(results)}")
+        typer.echo(json.dumps(Counter(r["platform"] for r in found).most_common(20)))
+        return
+    typer.echo(json.dumps(run_discovery(store, DATA, concurrency), ensure_ascii=False))
+
+
+@app.command()
 def index():
     """Build the hybrid search index over current notices and their documents' text."""
     from .embeddings import CachedEmbedder, SentenceTransformerEmbedder

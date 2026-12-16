@@ -17,7 +17,8 @@ import httpx
 DUMP_URL = "https://data.gov.cz/soubor/nkod.trig"
 OFN_MARK = "ofn.gov.cz/úřední-desky"
 OFN_MARK_ENCODED = "ofn.gov.cz/%C3%BA%C5%99edn%C3%AD-desky"
-USER_AGENT = "uredni-desky-harvester/0.1 (open data research)"
+USER_AGENT = ("Mozilla/5.0 (compatible; uredni-desky-harvester/0.2;"
+              " +https://github.com/Hathoriel/uredni-desky)")
 
 PREFIXES = """
 PREFIX dcat: <http://www.w3.org/ns/dcat#>

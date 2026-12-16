@@ -21,6 +21,7 @@ from pathlib import Path
 from .store import Store
 
 BOARDS_EVERY = timedelta(days=7)  # the catalog dump is ~200 MB; new boards appear rarely
+DISCOVER_EVERY = timedelta(days=30)  # municipal websites (6 000 sites, ~10 minutes)
 DOCUMENTS_PER_RUN = 100_000  # all new attachments; the first fill takes ~10 hours
 OCR_PER_RUN = 300
 ARCHIVE_AFTER = timedelta(days=30)  # text of notices taken down this long ago is compressed
@@ -126,6 +127,12 @@ def run_update(data: Path, log: Callable[[str], None] = print,
             return {"boards": len(found)}
 
         step("boards", boards)
+    found = data / "discovered.json"
+    if (not found.exists() or datetime.now() - datetime.fromtimestamp(found.stat().st_mtime)
+            > DISCOVER_EVERY):
+        from .discover import run_discovery
+
+        step("discover", lambda: run_discovery(store, data))
     step("locate", lambda: locate_boards(store))
     step("harvest", lambda: asyncio.run(harvest(store)))
     step("documents", lambda: asyncio.run(process_documents(store, limit=documents_limit,

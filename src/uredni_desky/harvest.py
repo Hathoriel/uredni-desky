@@ -7,18 +7,31 @@ court offices), so requests are limited per host as well as overall.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
 from urllib.parse import urlsplit
 
 import httpx
 
 from .http import client
-from .ofn import NotABoard, parse_board
+from .ofn import Board, NotABoard, parse_board
 from .store import PERSONAL_DATA_PUBLISHERS, Store, now
+from .webboards import (
+    MAX_PAGES,
+    NEEDS_DETAIL,
+    category_links,
+    detail_documents,
+    looks_like_board,
+    parse_web,
+    vismo_by_date,
+    vismo_pages,
+)
 
 MAX_FEED_BYTES = 50_000_000
+MAX_DETAILS = 200  # detail pages opened per web board and run (first run of a big board)
 
 
 def _decode(content: bytes):
@@ -52,6 +65,68 @@ async def fetch_board(http: httpx.AsyncClient, url: str, etag: str | None = None
         return "not_a_board", None, f"{type(e).__name__}: {e}"[:300], validators
 
 
+async def fetch_web_board(http: httpx.AsyncClient, fmt: str, url: str, known: set[str],
+                          page_url: str | None = None) -> tuple[str, Board | None, str | None]:
+    """A board that is a web page (or its RSS): the list, its further pages, and the detail
+    pages of notices not seen before, for their attachments."""
+    r = await http.get(url)
+    if r.status_code >= 400:
+        return f"http_{r.status_code}", None, f"HTTP {r.status_code}"
+    if len(r.content) > MAX_FEED_BYTES:
+        return "error", None, f"page too large ({len(r.content)} B)"
+    pages = [r]
+    if fmt == "vismo":
+        html = r.text
+        if by_date := vismo_by_date(html, str(r.url)):
+            r = await http.get(by_date)
+            pages = [r]
+        for page in vismo_pages(r.text, str(r.url))[:MAX_PAGES - 1]:
+            more = await http.get(page)
+            if more.status_code < 400:
+                pages.append(more)
+    try:
+        boards = [parse_web(fmt, p.content, str(p.url), p.encoding) for p in pages]
+    except NotABoard as e:
+        return "not_a_board", None, f"NotABoard: {e}"[:300]
+    if fmt == "generic" and not looks_like_board(boards[0]):
+        # an index of categories: read each category page one level down
+        found = []
+        for link in category_links(boards[0])[:MAX_PAGES]:
+            try:
+                sub = await http.get(link)
+                if sub.status_code < 400:
+                    found.append(parse_web(fmt, sub.content, str(sub.url), sub.encoding))
+            except (httpx.HTTPError, OSError, NotABoard):
+                continue
+        boards = [b for b in found if looks_like_board(b)]
+        if not boards:
+            return "not_a_board", None, "no notices recognised on the page or its categories"
+    notices = {n.key: n for b in boards for n in b.notices}
+    board_pages = {url, page_url, *(str(p.url) for p in pages)}
+    todo = [k for k in notices if k not in known
+            and (fmt in NEEDS_DETAIL or not notices[k].documents)
+            and notices[k].url not in board_pages]  # an item linking the board itself
+    if todo:
+        todo = sorted(todo, key=lambda k: notices[k].posted or date.min, reverse=True)
+        found: dict[str, tuple] = {}
+        for key in todo[:MAX_DETAILS]:  # newest first; the rest on the next runs
+            try:
+                d = await http.get(notices[key].url)
+            except (httpx.HTTPError, OSError):
+                continue
+            if d.status_code < 400 and "html" in d.headers.get("content-type", "html"):
+                found[key] = detail_documents(d.text, str(d.url))
+        # a file on most detail pages belongs to the site (a "latest documents" box), not to
+        # each notice
+        counts = Counter(doc.url for docs in found.values() for doc in docs)
+        shared = {u for u, c in counts.items() if len(found) >= 3 and c >= max(3, len(found) / 2)}
+        for key, docs in found.items():
+            notices[key] = dataclasses.replace(
+                notices[key], documents=tuple(doc for doc in docs if doc.url not in shared))
+    # page_url stays the one found by discovery (for RSS the parsed base is the feed)
+    return "ok", Board(page_url=None, operator_ico=None, notices=list(notices.values())), None
+
+
 async def harvest(
     store: Store,
     *,
@@ -61,8 +136,13 @@ async def harvest(
     include_personal: bool = False,
     progress: Callable[[str, str, dict | None], None] | None = None,
 ) -> dict:
+    week_ago = (datetime.now(UTC) - timedelta(days=7)).isoformat(timespec="seconds")
     boards = [b for b in store.boards() if (only is None or b["id"] in only)
-              and (include_personal or b["publisher"] not in PERSONAL_DATA_PUBLISHERS)]
+              and (include_personal or b["publisher"] not in PERSONAL_DATA_PUBLISHERS)
+              # a web page we could not read as a board: try again weekly, not daily
+              and not (only is None and b["format"] != "ofn"
+                       and b["last_status"] == "not_a_board"
+                       and (b["last_fetch_at"] or "") > week_ago)]
     total = defaultdict(int)
     hosts: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(per_host))
     overall = asyncio.Semaphore(concurrency)
@@ -76,9 +156,15 @@ async def harvest(
                 # parser re-reads feeds that failed before
                 ok = board["last_status"] == "ok"
                 try:
-                    status, parsed, error, validators = await fetch_board(
-                        http, board["feed_url"], board["etag"] if ok else None,
-                        board["last_modified"] if ok else None)
+                    if board["format"] != "ofn":
+                        validators = (None, None)
+                        status, parsed, error = await fetch_web_board(
+                            http, board["format"], board["feed_url"],
+                            store.detailed_keys(board["id"]), board["page_url"])
+                    else:
+                        status, parsed, error, validators = await fetch_board(
+                            http, board["feed_url"], board["etag"] if ok else None,
+                            board["last_modified"] if ok else None)
                 except (httpx.HTTPError, OSError) as e:
                     status, parsed, error = "error", None, f"{type(e).__name__}: {e}"[:300]
                     validators = (None, None)
