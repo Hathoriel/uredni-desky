@@ -15,10 +15,11 @@ opens their detail page (`detail_documents`).
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import date
 from email.utils import parsedate_to_datetime
-from html import unescape
+from html import escape, unescape
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree
 
@@ -34,7 +35,7 @@ MAX_PAGES = 20
 _CZ_DATE = re.compile(r"(\d{1,2})\.\s*(\d{1,2})\.\s*(\d{4})")
 _FILE = re.compile(
     r"\.(pdf|docx?|odt|rtf|xlsx?|ods|zip|jpe?g|png|tiff?)(?:$|[?#&])"
-    r"|e_download\.php|download\.php|/file/\d|/file\?id=|files?\.php\?|/download/|getfile|/priloh",
+    r"|e_download\.php|download\.php|File\.ashx\?|/file/\d|/file\?id=|files?\.php\?|/download/|getfile|/priloh",
     re.I)
 _URL = re.compile(r"https?://[^\s<>\"']+")
 _HTML_ENTITY = re.compile(rb"&([A-Za-z][A-Za-z0-9]*);")
@@ -135,9 +136,25 @@ def vismo_by_date(html: str, url: str) -> str | None:
     return None
 
 
+_GUARD_LINK = re.compile(r'href="([^"]*[?&](?:amp;)?xpr=1[^"]*)"')
+
+
+def vismo_unlock(content: bytes, url: str) -> str | None:
+    """Older vismo sites answer scripts with a short page asking to click through ("chránit web
+    před nadměrným automatizovaným přístupem"): the URL of that link, which the site serves
+    when asked with the page as referer. We read each board once a day, one request at a
+    time, which is not the excessive access the page guards against."""
+    if len(content) > 3000 or b"automatizovan" not in content:
+        return None
+    m = _GUARD_LINK.search(content.decode("utf-8", errors="replace"))
+    return urljoin(url, unescape(m[1])) if m else None
+
+
 def vismo_pages(html: str, url: str) -> list[str]:
+    """Further pages of a vismo board (newer: elparam-NN-page, older: stranka)."""
     pages = {}
-    for href in re.findall(r'href="([^"]*elparam-\d+-page=(\d+)[^"]*)"', html):
+    for href in re.findall(
+            r'href="([^"]*(?:elparam-\d+-page|[?&](?:amp;)?stranka)=(\d+)[^"]*)"', html):
         pages[int(href[1])] = urljoin(url, unescape(href[0]))
     return [pages[k] for k in sorted(pages) if k > 1][:MAX_PAGES - 1]
 
@@ -159,7 +176,29 @@ def parse_vismo(html: str, base: str) -> Board:
         folder = item.css_first(".site_board__folder__link")
         notices.setdefault(url, _notice(url, title[:500], times.get("from"), times.get("to"),
                                         _clean_text(folder) or None))
-    if not notices and "site_board" not in html:
+    # older vismo: li.urd-line rows, or rows of table.seznam, under h3/h4.ud folder headings
+    agenda = None
+    for node in tree.css("h3.ud, h4.ud, li.urd-line, table.seznam tbody tr"):
+        if node.tag in ("h3", "h4"):
+            text = _clean_text(node)
+            agenda = None if text.lower().startswith("stav ke dni") else text or None
+            continue
+        if node.tag == "li":
+            link = node.css_first(".urd-left a[href]")
+            posted = czech_date(_clean_text(node.css_first(".urd-from")))
+            until = czech_date(_clean_text(node.css_first(".urd-to")))
+        else:
+            cells = node.css("td")
+            link = next((a for td in cells[2:3] for a in td.css("a[href]")), None)
+            posted, until = (czech_date(_clean_text(td)) for td in (cells + [None, None])[:2])
+        if not link:
+            continue
+        url = urljoin(base, link.attributes["href"])
+        title = _clean_text(link)
+        docs = (Document(url=url, name=title),) if _FILE.search(url) else ()
+        notices.setdefault(url, _notice(url, title[:500], posted, until, agenda, docs))
+    old_vismo = 'class="ud' in html and "zobraz_dok.asp" in html  # an empty older board
+    if not notices and "site_board" not in html and not old_vismo:
         raise NotABoard("no vismo board markup")
     return Board(page_url=base, operator_ico=None, notices=list(notices.values()))
 
@@ -276,62 +315,154 @@ def parse_web(fmt: str, content: bytes, base: str, encoding: str | None = None) 
 # --- any other board page ----------------------------------------------------------------------
 
 _GENERIC_WORDS = re.compile(
-    r"^(st[aá]hnout( soubor)?|download|pdf|docx?|v[ií]ce|detail|zobrazit|otev[rř][ií]t"
+    r"^(st[aá]hnout( soubor)?|download|pdf|docx?|v[ií]ce( informac[ií])?|[cč][ií]st d[aá]l|cel[yý] [cč]l[aá]nek|detail|zobrazit|otev[rř][ií]t"
     r"|p[rř][ií]loh[ay]?|dokument|soubor|zde|odkaz|n[aá]hled|\d{4}|\W*)$", re.I)
 _JUNK = re.compile(r"skip to|p[rř]ej[ií]t na|archi[vů]|registrace|hled[aá]n[ií]|rss|"
                    r"p[rř]ihl[aá]sit|cookies|tisk|mapa str[aá]nek|^dal[sš][ií]|^p[rř]edchoz", re.I)
+_UNTIL = re.compile(r"(sejm\w*|\bdo)\W*$", re.I)  # "sejmuto:", "vyvěšeno do"
 _ROW_TAGS = ("li", "tr", "article", "dd", "p", "h2", "h3", "h4")
 _PAGING = re.compile(r"[?&](page|strana|start|offset|p)=\d+|/strana-\d+|/page/\d+", re.I)
 
 
-def _row(node):
-    """The list item, table row or paragraph a link sits in: its notice's text."""
+_LIGHT_CHROME = "footer, nav, [class*=cookie], [id*=cookie], [class*=breadcrumb]"
+
+
+def _strip(tree, selector: str) -> None:
+    for node in tree.css(selector):
+        # Galileo puts "menu138" on <body>; never drop what holds the page's content
+        if node.tag not in ("html", "body", "main") and node.css_first("h1") is None:
+            node.decompose()
+
+
+def _row(node, owns):
+    """The list item, table row or paragraph a link sits in: its notice's text. In a layout of
+    plain <div>s, the largest block around the link that holds no other notice's link."""
     hops, cur = 0, node.parent
     while cur is not None and hops < 6 and cur.tag not in ("body", "main"):
         if cur.tag in _ROW_TAGS or "item" in (cur.attributes.get("class") or ""):
             return cur
         cur, hops = cur.parent, hops + 1
-    return node.parent
+    best, cur = node.parent, node.parent
+    for _ in range(6):
+        cur = cur.parent
+        if cur is None or cur.tag in ("body", "main") or not owns(cur):
+            break
+        best = cur
+    return best
+
+
+def _data_documents(html: str) -> str:
+    """Files listed in a data attribute for a modal ("url^name|url^name"), as links."""
+    def links(m):
+        parts = (p.partition("^") for p in unescape(m[1]).split("|"))
+        return "".join(f'<a href="{escape(u)}" title="{escape(n or u)}">příloha</a> '
+                       for u, _, n in parts if u) + m[0]
+    return re.sub(r'<a\b[^>]*\bdata-documents="([^"]+)"[^>]*>', links, html)
+
+
+def _datatable_rows(html: str) -> str:
+    """Boards that ship their table as JSON for a script ({"title": {"display": "<a ...>"},
+    "published": {"display": "4.11.2025"}, "files": "<a ...>"}), as HTML rows."""
+    rows = []
+    for m in re.finditer(r'\[\s*\{\s*"title"\s*:\s*\{\s*"display"', html):
+        try:
+            items, _ = json.JSONDecoder().raw_decode(html[m.start():])
+        except ValueError:
+            continue
+        for it in items if isinstance(items, list) else ():
+            if not isinstance(it, dict):
+                continue
+
+            def show(key, it=it):
+                v = it.get(key)
+                return (v.get("display") if isinstance(v, dict) else v) or ""
+
+            rows.append(f"<tr><td>{show('title')}</td><td>{show('published')}</td>"
+                        f"<td>sejmuto {show('taken_off')}</td><td>{show('files')}</td></tr>")
+    return f"<table>{''.join(rows)}</table>" if rows else ""
 
 
 def parse_generic(html: str, base: str) -> Board:
     """A board page of unknown software: each file link, or link to a page under the
-    board's address, with the text and Czech dates around it is a notice.
+    board's address, with the text and Czech dates around it is a notice; a link to another
+    page of the site counts too when its row is dated.
 
-    Links in the site's header, menus, sidebars and footer are dropped first. A row's first
-    date is taken as posted, a date after "sejm"/"do" as the take-down date."""
+    Links in the site's header, menus, sidebars and footer are dropped first (when that leaves
+    nothing, as on page builders that call every block a widget, only the footer and
+    navigation are). A row's first date is taken as posted, a date after "sejm"/"do" as the
+    take-down date."""
+    html = _data_documents(html)
+    if extra := _datatable_rows(html):
+        html = html.replace("</body>", extra + "</body>") if "</body>" in html else html + extra
+    board = None
+    for chrome in (_CHROME, _LIGHT_CHROME):
+        try:
+            board = _parse_generic(html, base, chrome)
+        except NotABoard:
+            continue
+        if looks_like_board(board):
+            return board
+    if board is None:
+        raise NotABoard("no notices recognised on the page")
+    return board
+
+
+def _parse_generic(html: str, base: str, chrome: str) -> Board:
     tree = LexborHTMLParser(html)
-    for node in tree.css(_CHROME):
-        if node.tag not in ("html", "body", "main") and node.css_first("h1") is None:
-            node.decompose()
+    _strip(tree, chrome)
+    host = urlsplit(base).netloc
     board_path = urlsplit(base).path.rstrip("/")
-    notices: dict[int, dict] = {}  # by row
+    links = []  # (a, url, kind)
     for a in tree.css("a[href]"):
         href = unescape(a.attributes.get("href") or "").strip()
         if not href or href.startswith(("mailto:", "javascript:", "#", "tel:")):
             continue
         url = urljoin(base, href).split("#")[0]
         parts = urlsplit(url)
-        is_file = bool(_FILE.search(url))
-        is_detail = (not is_file and parts.netloc == urlsplit(base).netloc and board_path
-                     and parts.path.rstrip("/").startswith(board_path + "/")
-                     and parts.path.rstrip("/") != board_path and not _PAGING.search(url))
-        if not (is_file or is_detail):
+        path = parts.path.rstrip("/")
+        if _FILE.search(url):
+            kind = "file"
+        elif parts.netloc != host or _PAGING.search(url) or path in ("", board_path):
             continue
-        row = _row(a)
-        entry = notices.setdefault(id(row.mem_id) if hasattr(row, "mem_id") else id(row),
-                                   {"row": row, "detail": None, "files": {}, "texts": []})
+        elif board_path and path.startswith(board_path + "/"):
+            kind = "detail"
+        elif board_path:
+            kind = "loose"  # another page of the site: a notice only if its row is dated
+        else:
+            continue  # on a home page those are the news
+        links.append((a, url, kind))
+    pages = {url for _, url, kind in links if kind != "file"}
+
+    def owns(url):
+        def check(node):
+            return all(u == url or u not in pages
+                       for u in (urljoin(base, unescape(x.attributes.get("href") or ""))
+                                 .split("#")[0] for x in node.css("a[href]")))
+        return check
+
+    notices: dict[int, dict] = {}  # by row
+    for a, url, kind in links:
+        row = _row(a, owns(url))
+        entry = notices.setdefault(row.mem_id, {"row": row, "detail": None, "loose": None,
+                                                "files": {}, "texts": [], "loose_texts": []})
         text = _clean_text(a)
-        if is_file:
-            entry["files"].setdefault(url, text or None)
-        elif entry["detail"] is None:
-            entry["detail"] = url
+        if kind == "file":
+            named = text if text and not _GENERIC_WORDS.match(text) else None
+            entry["files"].setdefault(url, named or a.attributes.get("title") or text or None)
+        elif entry[kind] is None:
+            entry[kind] = url
         if text and not _GENERIC_WORDS.match(text):
-            entry["texts"].append(text)
+            entry["loose_texts" if kind == "loose" else "texts"].append(text)
     out: dict[str, Notice] = {}
     for entry in notices.values():
+        if not (entry["files"] or entry["detail"] or entry["loose"]):
+            continue
         row_text = _clean_text(entry["row"])
-        title = entry["texts"][0] if entry["texts"] else _CZ_DATE.sub("", row_text).strip(" -–|:")
+        texts = entry["texts"] or entry["loose_texts"]
+        if not texts and entry["row"].tag == "tr":  # a table: the first cell of text
+            texts = [t for td in entry["row"].css("td")
+                     if (t := _clean_text(td)) and not _CZ_DATE.fullmatch(t)][:1]
+        title = texts[0] if texts else _CZ_DATE.sub("", row_text).strip(" -–|:")
         title = re.sub(r"\s*\((?:pdf|docx?)[^)]*\)\s*$", "", title, flags=re.I)
         title = re.sub(r"\.(pdf|docx?|odt|rtf)$", "", title, flags=re.I).strip()
         if len(title) < 4 or _GENERIC_WORDS.match(title) or _JUNK.search(title[:40]):
@@ -343,14 +474,17 @@ def parse_generic(html: str, base: str) -> Board:
             before = row_text[max(0, m.start() - 25):m.start()].lower()
             in_range = i > 0 and re.fullmatch(r"\s*[-–—]\s*",
                                               row_text[dates[i - 1].end():m.start()])
-            if ("sejm" in before or " do" in before or in_range) and until is None:
+            if (_UNTIL.search(before) or in_range) and until is None:
                 until = d
             elif posted is None:
                 posted = d
+        if not (entry["files"] or entry["detail"]) and posted is None:
+            continue  # an undated link to another page: navigation, not a notice
         # "Návrh rozpočtu 27.11.2026 – 31.12.2026": the dates are not part of the title
         title = re.sub(r"\s*\d{1,2}\.\s*\d{1,2}\.\s*\d{4}(\s*[-–—]\s*\d{1,2}\.\s*\d{1,2}\."
                        r"\s*\d{4})?\s*$", "", title).strip(" -–|:") or title
-        key = entry["detail"] or next(iter(entry["files"]))
+        key = entry["detail"] or (entry["loose"] if not entry["files"] or entry["texts"] == []
+                                  and entry["loose"] else None) or next(iter(entry["files"]))
         docs = tuple(Document(url=u, name=n) for u, n in entry["files"].items())
         out.setdefault(key, Notice(key=key, iri=None, url=key, title=title[:500], posted=posted,
                                    relevant_until=until, ref_number=None, documents=docs))

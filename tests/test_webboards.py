@@ -14,6 +14,7 @@ from uredni_desky.webboards import (
     parse_vismo,
     vismo_by_date,
     vismo_pages,
+    vismo_unlock,
 )
 
 GALILEO = """<html><body class="body_uredni_deska menu138">
@@ -149,7 +150,7 @@ def test_board_feed_choice():
     news_only = {**base, "platform": "wordpress",
                  "rss": [{"url": "https://obec.cz/aktuality/feed", "title": "Aktuality"}]}
     assert _board_feed(news_only) == ("generic", base["board_url"])  # not the news feed
-    assert _board_feed({**base, "platform": "vismo-guarded"}) is None
+    assert _board_feed({**base, "platform": "vismo-guarded"}) == ("vismo", base["board_url"])
     alis = {**base, "platform": "unknown",
             "external": ["https://urednideska.alis.cz/obec-prusy-boskuvky?inputSearch="]}
     assert _board_feed(alis) == ("rss", "https://urednideska.alis.cz/obec-prusy-boskuvky/rss")
@@ -191,3 +192,66 @@ def test_generic_board_rows_dates_and_files():
     assert [d.url for d in p.documents] == [
         "https://www.drinov.cz/progres/lib/files.php?id=1232&table=files_board"]
     assert looks_like_board(board)
+
+
+VISMO_GUARD = ("""Pro zobrazení požadované stránky prosím klikněte <a href="/vismo/zobraz_dok.asp?ud=2&amp;xpr=1">
+zde</a>.<br/>Toto opatření nám pomáhá chránit web před nadměrným automatizovaným přístupem
+""").encode()
+
+VISMO_OLD = """<html><body><h3 class="ud">stav ke dni 16.12.2026</h3>
+<div class="strlistovani"><a href="/vismo/zobraz_dok.asp?ud=2&amp;xpr=1&amp;tzv=1&amp;pocet=25&amp;stranka=2">2</a></div>
+<h3 class="ud urd-list">Dotace - rok 2024</h3><ul class="ui"><li class="urd-line">
+<div class="urd-left"><strong><a href="/assets/File.ashx?id_org=8268&amp;id_dokumenty=40436">Smlouva o dotaci</a>
+</strong></div><div class="urd-right"><div class="urd-from">vyvěšeno&nbsp;od: 14.3.2024</div>
+<div class="urd-to">vyvěšeno&nbsp;do: 31.3.2027</div></div></li></ul>
+<h4 class="ud">Hospodaření 2025</h4><table class="seznam"><tbody>
+<tr class="b2"><td>7.5.2026</td><td>31.12.2026</td><td><strong>
+<a href="/zprava/d-10248">Zpráva o přezkoumání</a></strong></td><td><a href="/o-1774">Aleš</a></td></tr>
+</tbody></table><a href="/vismo/zobraz_dok.asp?x=1">zobraz_dok.asp</a></body></html>"""
+
+
+def test_vismo_click_through_page_and_older_markup():
+    base = "https://obec.cz/uredni-deska/2"
+    assert vismo_unlock(VISMO_GUARD, base) == "https://obec.cz/vismo/zobraz_dok.asp?ud=2&xpr=1"
+    assert vismo_unlock(VISMO_OLD.encode(), base) is None
+    board = parse_vismo(VISMO_OLD, base)
+    first, second = board.notices
+    assert (first.posted, first.relevant_until, first.agendas) == (
+        date(2024, 3, 14), date(2027, 3, 31), ("Dotace - rok 2024",))
+    assert [d.url for d in first.documents] == [first.url]  # the row links the file itself
+    assert (second.title, second.posted, second.agendas, second.documents) == (
+        "Zpráva o přezkoumání", date(2026, 5, 7), ("Hospodaření 2025",), ())
+    assert vismo_pages(VISMO_OLD, base)[0].endswith("stranka=2")
+    empty = """<h3 class="ud">stav ke dni 16.12.2026</h3><a href="/vismo/zobraz_dok.asp?ud=1">x</a>"""
+    assert parse_vismo(empty, base).notices == []
+
+
+def test_generic_page_builder_modal_files_json_table_and_dated_rows():
+    from uredni_desky.webboards import parse_generic
+
+    base = "https://obec.cz/urad/uredni-deska/"
+    elementor = """<html><body><div class="elementor-widget"><h3><a href="/wp-content/uploads/a.pdf">
+    Pozvánka na zastupitelstvo</a></h3><p>Vyvěšeno 1.12.2026</p></div>
+    <div class="elementor-widget"><h3><a href="/wp-content/uploads/b.pdf">Rozpočtové opatření</a>
+    </h3><p>Vyvěšeno 2.12.2026</p></div></body></html>"""
+    assert sorted(n.title for n in parse_generic(elementor, base).notices) == [
+        "Pozvánka na zastupitelstvo", "Rozpočtové opatření"]
+    modal = """<table><tr><td>Rozpočet 2027</td><td>05.12.2026</td><td><a href="#"
+    data-documents="/up/1.pdf^Návrh|/up/2.pdf^Vyvěšeno 6.12.2026">zobrazit</a></td></tr></table>"""
+    (n,) = parse_generic(modal, base).notices
+    assert (n.title, n.posted, [d.url for d in n.documents]) == (
+        "Rozpočet 2027", date(2026, 12, 5), ["https://obec.cz/up/1.pdf", "https://obec.cz/up/2.pdf"])
+    table = """<script>var d = [{"title":{"display":"<a href=\\"/urad/uredni-deska/40-ro\\">RO 7/2025</a>"},
+    "published":{"display":"14.10.2025"},"taken_off":{"display":"30.10.2025"},
+    "files":"<a href=\\"/webfiles/ro_7.pdf\\">PDF</a>"}];</script>"""
+    (n,) = parse_generic(table, base).notices
+    assert (n.url, n.title, n.posted, n.relevant_until, len(n.documents)) == (
+        "https://obec.cz/urad/uredni-deska/40-ro", "RO 7/2025", date(2025, 10, 14),
+        date(2025, 10, 30), 1)
+    divs = """<div class="list"><div class="r"><div class="t"><a href="/dokument/68f9/">Program dotací 2026</a>
+    </div><div><small>23.10.2025</small></div></div><div class="r"><div class="t"><a href="/dokument/7a1/">
+    Smlouva o dotaci</a></div><div><small>24.10.2025</small></div></div>
+    <div><a href="/kontakt/">Kontakt</a></div></div>"""
+    assert {(n.url, n.posted) for n in parse_generic(divs, base).notices} == {
+        ("https://obec.cz/dokument/68f9/", date(2025, 10, 23)),
+        ("https://obec.cz/dokument/7a1/", date(2025, 10, 24))}

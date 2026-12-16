@@ -28,6 +28,7 @@ from .webboards import (
     parse_web,
     vismo_by_date,
     vismo_pages,
+    vismo_unlock,
 )
 
 MAX_FEED_BYTES = 50_000_000
@@ -65,11 +66,18 @@ async def fetch_board(http: httpx.AsyncClient, url: str, etag: str | None = None
         return "not_a_board", None, f"{type(e).__name__}: {e}"[:300], validators
 
 
+async def _get(http: httpx.AsyncClient, url: str) -> httpx.Response:
+    r = await http.get(url)
+    if r.status_code < 400 and (unlocked := vismo_unlock(r.content, str(r.url))):
+        r = await http.get(unlocked, headers={"referer": str(r.url)})
+    return r
+
+
 async def fetch_web_board(http: httpx.AsyncClient, fmt: str, url: str, known: set[str],
                           page_url: str | None = None) -> tuple[str, Board | None, str | None]:
     """A board that is a web page (or its RSS): the list, its further pages, and the detail
     pages of notices not seen before, for their attachments."""
-    r = await http.get(url)
+    r = await _get(http, url)
     if r.status_code >= 400:
         return f"http_{r.status_code}", None, f"HTTP {r.status_code}"
     if len(r.content) > MAX_FEED_BYTES:
@@ -78,10 +86,10 @@ async def fetch_web_board(http: httpx.AsyncClient, fmt: str, url: str, known: se
     if fmt == "vismo":
         html = r.text
         if by_date := vismo_by_date(html, str(r.url)):
-            r = await http.get(by_date)
+            r = await _get(http, by_date)
             pages = [r]
         for page in vismo_pages(r.text, str(r.url))[:MAX_PAGES - 1]:
-            more = await http.get(page)
+            more = await _get(http, page)
             if more.status_code < 400:
                 pages.append(more)
     try:
@@ -93,7 +101,7 @@ async def fetch_web_board(http: httpx.AsyncClient, fmt: str, url: str, known: se
         found = []
         for link in category_links(boards[0])[:MAX_PAGES]:
             try:
-                sub = await http.get(link)
+                sub = await _get(http, link)
                 if sub.status_code < 400:
                     found.append(parse_web(fmt, sub.content, str(sub.url), sub.encoding))
             except (httpx.HTTPError, OSError, NotABoard):
@@ -105,13 +113,14 @@ async def fetch_web_board(http: httpx.AsyncClient, fmt: str, url: str, known: se
     board_pages = {url, page_url, *(str(p.url) for p in pages)}
     todo = [k for k in notices if k not in known
             and (fmt in NEEDS_DETAIL or not notices[k].documents)
-            and notices[k].url not in board_pages]  # an item linking the board itself
+            and notices[k].url not in board_pages  # an item linking the board itself
+            and not any(d.url == notices[k].url for d in notices[k].documents)]  # a file
     if todo:
         todo = sorted(todo, key=lambda k: notices[k].posted or date.min, reverse=True)
         found: dict[str, tuple] = {}
         for key in todo[:MAX_DETAILS]:  # newest first; the rest on the next runs
             try:
-                d = await http.get(notices[key].url)
+                d = await _get(http, notices[key].url)
             except (httpx.HTTPError, OSError):
                 continue
             if d.status_code < 400 and "html" in d.headers.get("content-type", "html"):

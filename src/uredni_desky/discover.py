@@ -255,6 +255,8 @@ def _board_feed(r: dict) -> tuple[str, str] | None:
         return p, galileo_full_list(url)
     if p in ("galileo", "vismo"):
         return p, url
+    if p == "vismo-guarded":  # older vismo behind a click-through page (see vismo_unlock)
+        return "vismo", url
     rss = [f for f in r.get("rss", []) if "desk" in (f["url"] + " " + (f["title"] or "")).lower()
            or f["url"].split("?")[0].rstrip("/") == url.split("?")[0].rstrip("/")]
     if rss:
@@ -265,8 +267,6 @@ def _board_feed(r: dict) -> tuple[str, str] | None:
         for pattern, fmt, feed in EXTERNAL:
             if m := pattern.match(link):
                 return fmt, feed(m[0])
-    if p in ("vismo-guarded",):  # asked bots to stay away
-        return None
     # a link to a service we do not read (GINIS cloud, Munipolis) is often just an app badge:
     # try the page itself
     return "generic", url
