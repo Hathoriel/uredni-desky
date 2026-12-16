@@ -77,13 +77,50 @@ def _pdf_pages(path: Path) -> int | None:
     return int(m.group(1)) if m else None
 
 
+OSD_MIN_CONFIDENCE = 2.0  # below this Tesseract is guessing (few characters on the page)
+
+
+def _rotation(image: Path) -> int:
+    """Clockwise degrees that turn a page upright, from Tesseract's orientation detection.
+
+    Scanned annexes are often landscape tables fed in sideways; read as they are, they come
+    out as garbage. Uses the osd model from Tesseract's own data folder.
+    """
+    try:
+        out = _run(["tesseract", str(image), "-", "--psm", "0"], timeout=60)
+    except (subprocess.SubprocessError, OSError):  # no osd model, or too little text to tell
+        return 0
+    rotate = re.search(r"^Rotate:\s+(\d+)", out, re.M)
+    confidence = re.search(r"^Orientation confidence:\s+([\d.]+)", out, re.M)
+    if not rotate or not confidence or float(confidence.group(1)) < OSD_MIN_CONFIDENCE:
+        return 0
+    return int(rotate.group(1)) % 360
+
+
+def _rotate_pgm(image: Path, degrees: int) -> None:
+    """Turn a binary greyscale PGM (what pdftoppm -gray writes) clockwise, in place."""
+    import numpy as np
+
+    data = image.read_bytes()
+    m = re.match(rb"P5\s+(\d+)\s+(\d+)\s+(\d+)\s", data)
+    if not m or int(m.group(3)) > 255:
+        return
+    width, height = int(m.group(1)), int(m.group(2))
+    pixels = np.frombuffer(data, np.uint8, width * height, m.end()).reshape(height, width)
+    turned = np.ascontiguousarray(np.rot90(pixels, -degrees // 90))
+    image.write_bytes(b"P5\n%d %d\n255\n" % (turned.shape[1], turned.shape[0])
+                      + turned.tobytes())
+
+
 def _ocr_pdf(path: Path, pages: int, max_pages: int = OCR_MAX_PAGES) -> str:
     last = min(pages, max_pages)
     with tempfile.TemporaryDirectory() as tmp:
-        _run(["pdftoppm", "-r", str(OCR_DPI), "-gray", "-png", "-l", str(last), str(path),
+        _run(["pdftoppm", "-r", str(OCR_DPI), "-gray", "-l", str(last), str(path),
               f"{tmp}/p"], timeout=300)
         texts = []
-        for img in sorted(Path(tmp).glob("p*.png")):
+        for img in sorted(Path(tmp).glob("p*.pgm")):
+            if degrees := _rotation(img):
+                _rotate_pgm(img, degrees)
             texts.append(_run(_tesseract(img), timeout=180))
     return "\n\n".join(texts)
 

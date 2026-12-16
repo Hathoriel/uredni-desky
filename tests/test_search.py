@@ -363,3 +363,18 @@ def test_pending_queue_is_newest_first_ignoring_impossible_dates(service):
                                       " ON n.id=d.notice_id WHERE d.id=?", (r["id"],)).fetchone()[0]
              for r in service.store.pending_documents()]
     assert order == ["2026-12-10", "5201-05-16"]  # a mistyped year does not jump the queue
+
+
+def test_sideways_page_is_turned_upright(tmp_path):
+    import numpy as np
+
+    from uredni_desky.documents import _rotate_pgm
+
+    page = np.arange(6, dtype=np.uint8).reshape(2, 3)  # 2 rows, 3 columns
+    img = tmp_path / "p-1.pgm"
+    img.write_bytes(b"P5\n3 2\n255\n" + page.tobytes())
+    _rotate_pgm(img, 90)
+    data = img.read_bytes()
+    assert data.startswith(b"P5\n2 3\n255\n")
+    turned = np.frombuffer(data[len(b"P5\n2 3\n255\n"):], np.uint8).reshape(3, 2)
+    assert turned.tolist() == np.rot90(page, -1).tolist()  # clockwise
