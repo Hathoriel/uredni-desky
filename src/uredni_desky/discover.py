@@ -21,15 +21,17 @@ import csv
 import io
 import json
 import re
+import unicodedata
 from collections import defaultdict
 from collections.abc import Callable
 from html import unescape
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 
 from .http import client
+from .webboards import _FILE, vismo_unlock
 
 WIKIDATA = "https://query.wikidata.org/sparql"
 # P7606: municipality code (ČSÚ), P4156: IČO, P856: official website
@@ -72,8 +74,10 @@ def board_links(page_url: str, html: str) -> list[str]:
         if not m or m.group(1).startswith(("mailto:", "tel:", "javascript:")):
             continue
         url = urljoin(page_url, unescape(m.group(1).strip())).split("#")[0]
-        text = unescape(_TAGS.sub(" ", inner))
-        if _BOARD_TEXT.search(text):
+        text = re.sub(r"\s+", " ", unescape(_TAGS.sub(" ", inner))).strip()
+        if _FILE.search(url):
+            continue  # a document posted on the board, not the board
+        if _BOARD_TEXT.search(text) and len(text) <= 60:  # a menu item, not a notice title
             by_text.append(url)
         elif _BOARD_URL.search(url):
             by_url.append(url)
@@ -96,9 +100,10 @@ def platform(url: str, html: str) -> str:
         return "galileo2"
     if 'data-application="vismo' in h or "site_board__item" in h:
         return "vismo"
+    if "urd-line" in h or ("/vismo/" in h and "aspinclude/vismoweb" in h):
+        return "vismo"  # older vismo, reached past its click-through page
     if "automatizovaným přístupem" in h and "/vismo/" in h:
-        # older vismo sites answer bots with a "click here" page; that is a request to stay
-        # away, so these boards are listed but not harvested
+        # older vismo's click-through page (harvest follows it, see webboards.vismo_unlock)
         return "vismo-guarded"
     if "?action=atom" in h or "antee.cz" in h:
         return "antee"
@@ -149,6 +154,11 @@ async def _get(http: httpx.AsyncClient, url: str, timeout: float = 25) -> tuple[
     r = await http.get(url, headers={"accept": "text/html,*/*;q=0.8"},
                        timeout=httpx.Timeout(timeout, connect=min(timeout, 20)))
     r.raise_for_status()
+    if unlocked := vismo_unlock(r.content, str(r.url)):  # older vismo's click-through page
+        r = await http.get(unlocked, headers={"accept": "text/html,*/*;q=0.8",
+                                              "referer": str(r.url)},
+                           timeout=httpx.Timeout(timeout, connect=min(timeout, 20)))
+        r.raise_for_status()
     return str(r.url), r.content[:MAX_PAGE].decode(r.encoding or "utf-8", errors="replace")
 
 
@@ -171,17 +181,71 @@ def external_boards(page_url: str, html: str) -> list[str]:
         urljoin(page_url, unescape(u)).split("#")[0] for u in _EXTERNAL_ANY.findall(html)))
 
 
-async def probe(http: httpx.AsyncClient, m: dict) -> dict:
-    out = {**m}
+def _fold(text: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", text.lower())
+                   if not unicodedata.combining(c))
+
+
+def candidate_sites(name: str) -> list[str]:
+    """Addresses municipal websites usually have, for a website Wikidata has wrong."""
+    words = re.findall(r"[a-z0-9]+", _fold(name))
+    slugs = dict.fromkeys(["-".join(words), "".join(words)])
+    out = []
+    for slug in slugs:
+        for prefix in ("obec", "obec-", "", "mesto", "mesto-", "ou", "ou-", "mestys", "obec"):
+            for tld in (".cz", ".eu"):
+                if tld == ".eu" and prefix not in ("", "obec"):
+                    continue
+                out.append(f"https://www.{prefix}{slug}{tld}/")
+    return list(dict.fromkeys(out))
+
+
+def is_their_site(html: str, m: dict) -> bool:
+    """The page belongs to the municipality: it shows its IČO, or (for a name no other
+    municipality has) its name in the title."""
+    if m.get("ico") and re.search(rf"\b0*{int(m['ico'])}\b", re.sub(r"(\d)\s+(?=\d)", r"\1", html)):
+        return True
+    title = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+    return bool(m.get("unique_name") and title and _fold(m["name"]) in _fold(unescape(title[1])))
+
+
+def _names_municipality(html: str, name: str) -> bool:
+    title = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+    return bool(title and _fold(name) in _fold(unescape(title[1]))
+                and re.search(r"obec|mest|urad|starost", _fold(html[:300_000])))
+
+
+async def _home(http: httpx.AsyncClient, m: dict, out: dict) -> tuple[str, str] | None:
+    """The municipality's home page: from Wikidata, or found at a usual address when that one
+    is down or belongs to someone else now (a parked or resold domain)."""
     home = None
     for attempt in range(2):  # slow small servers: one more try with a longer timeout
         try:
-            home_url, home = await _get(http, m["web"], timeout=25 if attempt == 0 else 60)
+            home = await _get(http, m["web"], timeout=25 if attempt == 0 else 60)
             break
         except (httpx.HTTPError, OSError, ValueError) as e:
             out["error"] = f"web: {type(e).__name__}"
-    if home is None:
+    if home and (is_their_site(home[1], m) or _names_municipality(home[1], m["name"])):
+        return home
+    for site in candidate_sites(m["name"]):
+        if _host(site) == _host(m["web"]):
+            continue
+        try:
+            found = await _get(http, site, timeout=15)
+        except (httpx.HTTPError, OSError, ValueError):
+            continue
+        if is_their_site(found[1], m):
+            out["web_found"] = site
+            return found
+    return home
+
+
+async def probe(http: httpx.AsyncClient, m: dict) -> dict:
+    out = {**m}
+    found = await _home(http, m, out)
+    if found is None:
         return out
+    home_url, home = found
     out.pop("error", None)
     out["home_url"] = home_url
     links = board_links(home_url, home)
@@ -228,14 +292,18 @@ async def discover(municipalities: list[dict], *, concurrency: int = 32,
                 progress(result)
             return result
 
-        return await asyncio.gather(*(one(m) for m in municipalities if m.get("web")))
+        names = defaultdict(int)
+        for m in municipalities:
+            names[_fold(m["name"])] += 1
+        return await asyncio.gather(*(one({**m, "unique_name": names[_fold(m["name"])] == 1})
+                                      for m in municipalities if m.get("web")))
 
 
 def covered_icos(store) -> set[str]:
     """IČOs that already have a working board from the catalog."""
     rows = store.db.execute(
         "SELECT operator_ico, publisher_ico FROM boards WHERE last_status='ok'"
-        " AND format='ofn'").fetchall()
+        " AND format='ofn' AND id NOT LIKE 'web:%'").fetchall()
     return {(ico or "").zfill(8) for r in rows for ico in r if ico}
 
 
@@ -249,6 +317,8 @@ def _board_feed(r: dict) -> tuple[str, str] | None:
     if r.get("ofn"):
         return "ofn", r["ofn"][0]
     p, url = r.get("platform"), r.get("board_url")
+    if "/wab/eud/" in (url or "").lower():  # Gordic EUD exports OFN itself
+        return "ofn", url.split("/wab/eud/")[0] + "/wab/eud/ODExportData.action"
     if p == "galileo2":
         from .webboards import galileo_full_list
 
@@ -276,7 +346,14 @@ def web_boards(results: list[dict]) -> list[dict]:
     """Discovered boards to harvest: not covered by the catalog, in a format we read."""
     boards = []
     for r in results:
-        if r.get("covered") or not r.get("board_url") or not (feed := _board_feed(r)):
+        if r.get("covered"):
+            continue
+        if not r.get("board_url") and r.get("home_platform") == "vismo" and r.get("home_url"):
+            # the board link sits in a menu discovery did not see; vismo boards have fixed
+            # addresses the harvest tries from the site root
+            root = urlunsplit(urlsplit(r["home_url"])._replace(path="/", query="", fragment=""))
+            r = {**r, "board_url": root, "platform": "vismo"}
+        if not r.get("board_url") or not (feed := _board_feed(r)):
             continue
         fmt, feed_url = feed
         boards.append({
@@ -305,4 +382,32 @@ def run_discovery(store, data: Path, concurrency: int = 32, progress=None) -> di
     store.upsert_boards(boards)
     return {"municipalities": len(results),
             "board_found": sum(1 for r in results if r.get("board_url")),
+            "registered": dict(Counter(b["format"] for b in boards))}
+
+
+def rediscover_missing(store, data: Path, concurrency: int = 32, progress=None) -> dict:
+    """Probe again only the municipalities without a working board (none found, or the one
+    found reads as empty or not a board), merge them into data/discovered.json, register."""
+    from collections import Counter
+
+    path = data / "discovered.json"
+    results = json.loads(path.read_text())
+    covered = covered_icos(store)
+    working = {row[0] for row in store.db.execute(
+        "SELECT id FROM boards WHERE id LIKE 'web:%' AND last_status='ok'"
+        " AND COALESCE(notice_count, 0) > 0")}
+    todo = [r for r in results if r.get("ico") not in covered
+            and f"web:{r['kod']}" not in working]
+    keep = ("kod", "name", "ico", "web")
+    redone = asyncio.run(discover([{k: r.get(k) for k in keep} for r in todo],
+                                  concurrency=concurrency, progress=progress))
+    by_kod = {r["kod"]: r for r in redone}
+    results = [by_kod.get(r["kod"], r) for r in results]
+    for r in results:
+        r["covered"] = r.get("ico") in covered
+    save(results, path)
+    boards = web_boards(results)
+    store.upsert_boards(boards)
+    return {"probed": len(redone), "board_found": sum(1 for r in redone if r.get("board_url")),
+            "web_found": sum(1 for r in redone if r.get("web_found")),
             "registered": dict(Counter(b["format"] for b in boards))}

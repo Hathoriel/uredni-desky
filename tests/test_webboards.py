@@ -255,3 +255,49 @@ def test_generic_page_builder_modal_files_json_table_and_dated_rows():
     assert {(n.url, n.posted) for n in parse_generic(divs, base).notices} == {
         ("https://obec.cz/dokument/68f9/", date(2025, 10, 23)),
         ("https://obec.cz/dokument/7a1/", date(2025, 10, 24))}
+
+
+def test_generic_same_page_details_table_dates_and_file_lists_in_cells():
+    from uredni_desky.webboards import parse_generic
+
+    ginis = """<table><tr><td>OULU 858/2026<br><a href="/lukavice/?cs=OULUs%20719">OULUs 719</a></td>
+    <td><a href="/lukavice/?id=OULU1-0&kategorie=Obec">Pozvánka na zastupitelstvo obce č.3</a></td>
+    <td>Obec Lukavice</td><td>08.12.2026</td><td>17.12.2026</td></tr></table>
+    <a href="/lukavice/?kategorie=Obec">Obec</a>"""
+    (n,) = parse_generic(ginis, "https://ude.ginis.cloud/lukavice/").notices
+    assert (n.url, n.title, n.posted, n.relevant_until) == (
+        "https://ude.ginis.cloud/lukavice/?id=OULU1-0&kategorie=Obec",
+        "Pozvánka na zastupitelstvo obce č.3", date(2026, 12, 8), date(2026, 12, 17))
+    joomla = """<table><tr><td>7.12.2026</td><td> 17.12.2026 </td><td> Pozvánka na zasedání </td>
+    <td><ul class="files"><li><a href="/uredni-deska/urednideska/1100?task=download">[<span>pdf</span>]</a>
+    [207 kB]</li></ul></td></tr></table>"""
+    (n,) = parse_generic(joomla, "https://obec.cz/uredni-deska").notices
+    assert (n.title, n.posted, n.relevant_until, len(n.documents)) == (
+        "Pozvánka na zasedání", date(2026, 12, 7), date(2026, 12, 17), 1)
+    eobec = "<table><tr><td>" + "".join(
+        f"""<div class="block_deska"><div><a href="urednideska.php?soubor={i}">Dokument {i}</a></div>
+        <div>Vyvěšeno: <strong>0{i}.&nbsp;12.&nbsp;2026</strong> Sejmout: <strong>31.&nbsp;12.&nbsp;2027
+        </strong></div></div>""" for i in range(1, 6)) + "</td></tr></table>"
+    notices = parse_generic(eobec, "https://obec-ud.e-obec.cz/urednideska.php").notices
+    assert sorted((n.title, n.posted, n.relevant_until) for n in notices)[0] == (
+        "Dokument 1", date(2026, 12, 1), date(2027, 12, 31))
+    assert len(notices) == 5
+
+
+def test_discovery_guesses_and_checks_sites_and_skips_documents_as_board_links():
+    from uredni_desky.discover import candidate_sites, is_their_site
+
+    assert "https://www.obec-nova-ves.cz/" in candidate_sites("Nová Ves")
+    assert "https://www.novaves.cz/" in candidate_sites("Nová Ves")
+    m = {"name": "Oslavička", "ico": "00378097", "unique_name": True}
+    assert is_their_site("<footer>IČ: 003 78 097</footer>", m)
+    assert is_their_site("<title>Obec Oslavička</title>", m)
+    assert not is_their_site("<title>Obec Oslavička</title>", {**m, "unique_name": False})
+    assert not is_their_site("<title>Bedding shop</title>", m)
+    home = """<a href="/deska/vyhlaska.pdf">Úřední deska – vyhláška</a>
+    <a href="/uredni-deska/oznameni-o-zverejneni-navrhu-rozpoctu-obce-na-uredni-desce-1201.html">
+    Oznámení o zveřejnění návrhu rozpočtu obce na úřední desce a elektronické úřední desce</a>
+    <a href="/urad/uredni-deska/">Úřední deska</a>"""
+    assert board_links("https://obec.cz/", home)[0] == "https://obec.cz/urad/uredni-deska/"
+    assert _board_feed({"platform": "unknown", "board_url": "https://portal.mesto.cz/wab/eud/Eud.action"}) == (
+        "ofn", "https://portal.mesto.cz/wab/eud/ODExportData.action")

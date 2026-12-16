@@ -135,6 +135,8 @@ def discover(
     concurrency: int = 32,
     probe: bool = typer.Option(True, help="Probe the websites; --no-probe only registers the"
                                " boards from the last data/discovered.json."),
+    missing: bool = typer.Option(False, help="Probe again only municipalities without a"
+                                 " working board and merge them into discovered.json."),
 ):
     """Find municipal boards outside the catalog: websites from Wikidata, board link, software."""
     import random
@@ -155,6 +157,11 @@ def discover(
         store.upsert_boards(boards)
         typer.echo(f"{len(boards)} web boards registered: "
                    + json.dumps(Counter(b["format"] for b in boards)))
+        return
+    if missing:
+        from .discover import rediscover_missing
+
+        typer.echo(json.dumps(rediscover_missing(store, DATA, concurrency), ensure_ascii=False))
         return
     if limit:  # a sample: report only, register nothing (it would look like full coverage)
         municipalities = random.Random(7).sample(load_municipalities(), limit)

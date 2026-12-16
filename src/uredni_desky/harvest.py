@@ -12,7 +12,7 @@ import json
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
@@ -24,6 +24,7 @@ from .webboards import (
     NEEDS_DETAIL,
     category_links,
     detail_documents,
+    iframe_links,
     looks_like_board,
     parse_web,
     vismo_by_date,
@@ -77,7 +78,15 @@ async def fetch_web_board(http: httpx.AsyncClient, fmt: str, url: str, known: se
                           page_url: str | None = None) -> tuple[str, Board | None, str | None]:
     """A board that is a web page (or its RSS): the list, its further pages, and the detail
     pages of notices not seen before, for their attachments."""
-    r = await _get(http, url)
+    if fmt == "vismo" and urlsplit(url).path in ("", "/"):
+        # a vismo site whose board link discovery did not find: the board's usual addresses
+        for path in ("/uredni-deska", "/vismo/zobraz_dok.asp?ud=1"):
+            r = await _get(http, urljoin(url, path))
+            if r.status_code < 400 and ("site_board" in r.text or "urd-line" in r.text
+                                        or 'class="ud' in r.text):
+                break
+    else:
+        r = await _get(http, url)
     if r.status_code >= 400:
         return f"http_{r.status_code}", None, f"HTTP {r.status_code}"
     if len(r.content) > MAX_FEED_BYTES:
@@ -95,11 +104,15 @@ async def fetch_web_board(http: httpx.AsyncClient, fmt: str, url: str, known: se
     try:
         boards = [parse_web(fmt, p.content, str(p.url), p.encoding) for p in pages]
     except NotABoard as e:
-        return "not_a_board", None, f"NotABoard: {e}"[:300]
+        if fmt != "generic":
+            return "not_a_board", None, f"NotABoard: {e}"[:300]
+        boards = [Board(page_url=str(pages[0].url), operator_ico=None, notices=[])]
     if fmt == "generic" and not looks_like_board(boards[0]):
-        # an index of categories: read each category page one level down
+        # a board embedded from another service, or an index of categories: read each
+        # frame, or category page, one level down
         found = []
-        for link in category_links(boards[0])[:MAX_PAGES]:
+        for link in [*iframe_links(pages[0].text, str(pages[0].url)),
+                     *category_links(boards[0])][:MAX_PAGES]:
             try:
                 sub = await _get(http, link)
                 if sub.status_code < 400:

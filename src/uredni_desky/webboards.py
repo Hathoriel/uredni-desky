@@ -35,7 +35,7 @@ MAX_PAGES = 20
 _CZ_DATE = re.compile(r"(\d{1,2})\.\s*(\d{1,2})\.\s*(\d{4})")
 _FILE = re.compile(
     r"\.(pdf|docx?|odt|rtf|xlsx?|ods|zip|jpe?g|png|tiff?)(?:$|[?#&])"
-    r"|e_download\.php|download\.php|File\.ashx\?|/file/\d|/file\?id=|files?\.php\?|/download/|getfile|/priloh",
+    r"|e_download\.php|download\.php|File\.ashx\?|[?&]soubor=\d|soubor(_\d+)?\.php\?|[?&]task=download|/file/\d|/file\?id=|files?\.php\?|/download/|getfile|/priloh",
     re.I)
 _URL = re.compile(r"https?://[^\s<>\"']+")
 _HTML_ENTITY = re.compile(rb"&([A-Za-z][A-Za-z0-9]*);")
@@ -340,6 +340,18 @@ def _row(node, owns):
     hops, cur = 0, node.parent
     while cur is not None and hops < 6 and cur.tag not in ("body", "main"):
         if cur.tag in _ROW_TAGS or "item" in (cur.attributes.get("class") or ""):
+            if len(_CZ_DATE.findall(cur.text())) > 4:  # a layout table holding them all
+                break
+            if cur.tag in ("li", "p") and not _CZ_DATE.search(cur.text()):
+                # a list of files inside a table cell: the notice is the table row
+                row = cur.parent
+                for _ in range(4):
+                    if row is None or row.tag == "tr":
+                        break
+                    row = row.parent
+                if row is not None and row.tag == "tr" and len(
+                        _CZ_DATE.findall(row.text())) <= 4:
+                    return row
             return cur
         cur, hops = cur.parent, hops + 1
     best, cur = node.parent, node.parent
@@ -412,6 +424,7 @@ def _parse_generic(html: str, base: str, chrome: str) -> Board:
     _strip(tree, chrome)
     host = urlsplit(base).netloc
     board_path = urlsplit(base).path.rstrip("/")
+    base_query = urlsplit(base).query
     links = []  # (a, url, kind)
     for a in tree.css("a[href]"):
         href = unescape(a.attributes.get("href") or "").strip()
@@ -422,8 +435,11 @@ def _parse_generic(html: str, base: str, chrome: str) -> Board:
         path = parts.path.rstrip("/")
         if _FILE.search(url):
             kind = "file"
-        elif parts.netloc != host or _PAGING.search(url) or path in ("", board_path):
+        elif parts.netloc != host or _PAGING.search(url) or path == "" or (
+                path == board_path and (not parts.query or parts.query == base_query)):
             continue
+        elif path == board_path:
+            kind = "loose"  # ?id=…: a notice of this page when its row is dated
         elif board_path and path.startswith(board_path + "/"):
             kind = "detail"
         elif board_path:
@@ -432,10 +448,13 @@ def _parse_generic(html: str, base: str, chrome: str) -> Board:
             continue  # on a home page those are the news
         links.append((a, url, kind))
     pages = {url for _, url, kind in links if kind != "file"}
+    files = {url for _, url, kind in links if kind == "file"}
 
     def owns(url):
+        own = pages | files if url in files else pages
+
         def check(node):
-            return all(u == url or u not in pages
+            return len(_CZ_DATE.findall(node.text())) <= 4 and all(u == url or u not in own
                        for u in (urljoin(base, unescape(x.attributes.get("href") or ""))
                                  .split("#")[0] for x in node.css("a[href]")))
         return check
@@ -444,14 +463,16 @@ def _parse_generic(html: str, base: str, chrome: str) -> Board:
     for a, url, kind in links:
         row = _row(a, owns(url))
         entry = notices.setdefault(row.mem_id, {"row": row, "detail": None, "loose": None,
-                                                "files": {}, "texts": [], "loose_texts": []})
+                                                "detail_len": 0, "loose_len": 0, "files": {}, "texts": [], "loose_texts": []})
         text = _clean_text(a)
         if kind == "file":
-            named = text if text and not _GENERIC_WORDS.match(text) else None
+            named = text if text and not _GENERIC_WORDS.match(text.strip("[]() ")) else None
             entry["files"].setdefault(url, named or a.attributes.get("title") or text or None)
-        elif entry[kind] is None:
-            entry[kind] = url
-        if text and not _GENERIC_WORDS.match(text):
+        elif entry[kind] is None or len(text) > entry[kind + "_len"]:
+            # of a row's links to pages, the notice's is the one with the longest text (not
+            # the file number's)
+            entry[kind], entry[kind + "_len"], entry[kind + "_text"] = url, len(text), text
+        if text and not _GENERIC_WORDS.match(text.strip("[]() ")):
             entry["loose_texts" if kind == "loose" else "texts"].append(text)
     out: dict[str, Notice] = {}
     for entry in notices.values():
@@ -459,10 +480,14 @@ def _parse_generic(html: str, base: str, chrome: str) -> Board:
             continue
         row_text = _clean_text(entry["row"])
         texts = entry["texts"] or entry["loose_texts"]
+        chosen = entry.get("detail_text") or entry.get("loose_text")
+        if chosen and not _GENERIC_WORDS.match(chosen):
+            texts = [chosen]
         if not texts and entry["row"].tag == "tr":  # a table: the first cell of text
             texts = [t for td in entry["row"].css("td")
                      if (t := _clean_text(td)) and not _CZ_DATE.fullmatch(t)][:1]
         title = texts[0] if texts else _CZ_DATE.sub("", row_text).strip(" -–|:")
+        title = re.sub(r"^(n[aá]zev( dokumentu)?|p[rř]edm[eě]t)\s*:\s*", "", title, flags=re.I)
         title = re.sub(r"\s*\((?:pdf|docx?)[^)]*\)\s*$", "", title, flags=re.I)
         title = re.sub(r"\.(pdf|docx?|odt|rtf)$", "", title, flags=re.I).strip()
         if len(title) < 4 or _GENERIC_WORDS.match(title) or _JUNK.search(title[:40]):
@@ -478,7 +503,14 @@ def _parse_generic(html: str, base: str, chrome: str) -> Board:
                 until = d
             elif posted is None:
                 posted = d
-        if not (entry["files"] or entry["detail"]) and posted is None:
+        if entry["row"].tag == "tr":  # cells holding only a date: posted, then take-down
+            cells = [czech_date(t) for td in entry["row"].css("td")
+                     if _CZ_DATE.fullmatch(t := _clean_text(td))]
+            if cells:
+                posted, until = cells[0], cells[1] if len(cells) > 1 else until
+        if not (entry["files"] or entry["detail"]) and (
+                posted is None or entry["row"].tag in ("body", "html", "main")
+                or len(dates) > 4):
             continue  # an undated link to another page: navigation, not a notice
         # "Návrh rozpočtu 27.11.2026 – 31.12.2026": the dates are not part of the title
         title = re.sub(r"\s*\d{1,2}\.\s*\d{1,2}\.\s*\d{4}(\s*[-–—]\s*\d{1,2}\.\s*\d{1,2}\."
@@ -491,6 +523,22 @@ def _parse_generic(html: str, base: str, chrome: str) -> Board:
     if not out:
         raise NotABoard("no notices recognised on the page")
     return Board(page_url=base, operator_ico=None, notices=list(out.values()))
+
+
+_NOT_BOARD_FRAME = re.compile(r"google|mapy|map\.php|mapa\.php|meteo|pocasi|weather|youtube|"
+                              r"facebook|clock|calendar|kalendar|widget|chatbot|advbox|"
+                              r"^about:|^data:", re.I)
+
+
+def iframe_links(html: str, base: str) -> list[str]:
+    """Frames that may hold the board (a hosted board embedded in the site's page)."""
+    tree = LexborHTMLParser(html)
+    out = []
+    for f in tree.css("iframe[src]"):
+        src = re.sub(r"\s+", "", f.attributes.get("src") or "")
+        if src and not _NOT_BOARD_FRAME.search(src):
+            out.append(urljoin(base, src))
+    return out[:3]
 
 
 def looks_like_board(board: Board) -> bool:
