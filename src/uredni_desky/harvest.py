@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import re
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
@@ -23,9 +24,11 @@ from .webboards import (
     MAX_PAGES,
     NEEDS_DETAIL,
     category_links,
+    content_links,
     detail_documents,
     iframe_links,
     looks_like_board,
+    looks_official,
     parse_web,
     vismo_by_date,
     vismo_pages,
@@ -33,6 +36,8 @@ from .webboards import (
 )
 
 MAX_FEED_BYTES = 50_000_000
+_BOARD_HOST = re.compile(r"^(ud|ude|deska|edeska|e-deska|urednideska|uredni-deska)[.-]|"
+                         r"-ud\.", re.I)  # ud.obec.cz, obec-ud.e-obec.cz
 MAX_DETAILS = 200  # detail pages opened per web board and run (first run of a big board)
 
 
@@ -111,8 +116,10 @@ async def fetch_web_board(http: httpx.AsyncClient, fmt: str, url: str, known: se
         # a board embedded from another service, or an index of categories: read each
         # frame, or category page, one level down
         found = []
-        for link in [*iframe_links(pages[0].text, str(pages[0].url)),
-                     *category_links(boards[0])][:MAX_PAGES]:
+        page_html, page_base = pages[0].text, str(pages[0].url)
+        links = dict.fromkeys([*iframe_links(page_html, page_base), *category_links(boards[0]),
+                               *content_links(page_html, page_base)])
+        for link in list(links)[:MAX_PAGES]:
             try:
                 sub = await _get(http, link)
                 if sub.status_code < 400:
@@ -122,6 +129,11 @@ async def fetch_web_board(http: httpx.AsyncClient, fmt: str, url: str, known: se
         boards = [b for b in found if looks_like_board(b)]
         if not boards:
             return "not_a_board", None, "no notices recognised on the page or its categories"
+    home = (urlsplit(url).path in ("", "/") and not urlsplit(url).query
+            and not _BOARD_HOST.search(urlsplit(url).netloc))
+    if fmt == "generic" and home and not looks_official(boards):
+        # a site's home page (discovery found no board link) lists news, not notices
+        return "not_a_board", None, "a home page listing news, not notices"
     notices = {n.key: n for b in boards for n in b.notices}
     board_pages = {url, page_url, *(str(p.url) for p in pages)}
     todo = [k for k in notices if k not in known

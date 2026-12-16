@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from datetime import date
 from email.utils import parsedate_to_datetime
 from html import escape, unescape
@@ -32,7 +33,7 @@ NEEDS_DETAIL = ("galileo", "galileo2", "vismo")  # list pages without attachment
 # RSS items name their attachments on some sites only; the others get their detail page too
 MAX_PAGES = 20
 
-_CZ_DATE = re.compile(r"(\d{1,2})\.\s*(\d{1,2})\.\s*(\d{4})")
+_CZ_DATE = re.compile(r"(?<![\d.])(\d{1,2})\.\s*(\d{1,2})\.\s*(\d{4}|(?:1[5-9]|[23]\d)(?![\d.]))")  # "14.12.26" too
 _FILE = re.compile(
     r"\.(pdf|docx?|odt|rtf|xlsx?|ods|zip|jpe?g|png|tiff?)(?:$|[?#&])"
     r"|e_download\.php|download\.php|File\.ashx\?|[?&]soubor=\d|soubor(_\d+)?\.php\?|[?&]task=download|/file/\d|/file\?id=|files?\.php\?|/download/|getfile|/priloh",
@@ -46,7 +47,8 @@ def czech_date(text: str | None) -> date | None:
     if not text or not (m := _CZ_DATE.search(text)):
         return None
     try:
-        return date(int(m[3]), int(m[2]), int(m[1]))
+        year = int(m[3])
+        return date(year + 2000 if year < 100 else year, int(m[2]), int(m[1]))
     except ValueError:
         return None
 
@@ -317,7 +319,8 @@ def parse_web(fmt: str, content: bytes, base: str, encoding: str | None = None) 
 _GENERIC_WORDS = re.compile(
     r"^(st[aá]hnout( soubor)?|download|pdf|docx?|v[ií]ce( informac[ií])?|[cč][ií]st d[aá]l|cel[yý] [cč]l[aá]nek|detail|zobrazit|otev[rř][ií]t"
     r"|p[rř][ií]loh[ay]?|dokument|soubor|zde|odkaz|n[aá]hled|\d{4}|\W*)$", re.I)
-_JUNK = re.compile(r"skip to|p[rř]ej[ií]t na|archi[vů]|registrace|hled[aá]n[ií]|rss|"
+_JUNK = re.compile(r"ochran\w* osobn|gdpr|prohl[aá][sš]en[ií] o p[rř][ií]stupnosti|"
+                   r"ochrana-osobnich|prohlaseni-o-ochrane|skip to|p[rř]ej[ií]t na|archi[vů]|registrace|hled[aá]n[ií]|rss|"
                    r"p[rř]ihl[aá]sit|cookies|tisk|mapa str[aá]nek|^dal[sš][ií]|^p[rř]edchoz", re.I)
 _UNTIL = re.compile(r"(sejm\w*|\bdo)\W*$", re.I)  # "sejmuto:", "vyvěšeno do"
 _ROW_TAGS = ("li", "tr", "article", "dd", "p", "h2", "h3", "h4")
@@ -334,26 +337,29 @@ def _strip(tree, selector: str) -> None:
             node.decompose()
 
 
+_ITEM_CLASS = re.compile(r"item|card|post|entry|record|zaznam|notice|panel-|report", re.I)
+
+
 def _row(node, owns):
-    """The list item, table row or paragraph a link sits in: its notice's text. In a layout of
-    plain <div>s, the largest block around the link that holds no other notice's link."""
-    hops, cur = 0, node.parent
-    while cur is not None and hops < 6 and cur.tag not in ("body", "main"):
-        if cur.tag in _ROW_TAGS or "item" in (cur.attributes.get("class") or ""):
-            if len(_CZ_DATE.findall(cur.text())) > 4:  # a layout table holding them all
+    """The list item, table row or paragraph a link sits in: its notice's text. When that
+    holds no date (a list of files under the notice's heading), the nearest enclosing block
+    that does and holds no other notice's link. In a layout of plain <div>s, the largest
+    block around the link that holds no other notice's link."""
+    first, hops, cur = None, 0, node.parent
+    while cur is not None and hops < 8 and cur.tag not in ("body", "main"):
+        if cur.tag in _ROW_TAGS or _ITEM_CLASS.search(cur.attributes.get("class") or ""):
+            n = len(_CZ_DATE.findall(cur.text()))
+            if n > 4:  # a layout table or list holding them all
                 break
-            if cur.tag in ("li", "p") and not _CZ_DATE.search(cur.text()):
-                # a list of files inside a table cell: the notice is the table row
-                row = cur.parent
-                for _ in range(4):
-                    if row is None or row.tag == "tr":
-                        break
-                    row = row.parent
-                if row is not None and row.tag == "tr" and len(
-                        _CZ_DATE.findall(row.text())) <= 4:
-                    return row
-            return cur
+            if first is None:
+                first = cur
+            if n:
+                return cur
+            if not owns(cur):
+                return first
         cur, hops = cur.parent, hops + 1
+    if first is not None:
+        return first
     best, cur = node.parent, node.parent
     for _ in range(6):
         cur = cur.parent
@@ -483,6 +489,8 @@ def _parse_generic(html: str, base: str, chrome: str) -> Board:
         chosen = entry.get("detail_text") or entry.get("loose_text")
         if chosen and not _GENERIC_WORDS.match(chosen):
             texts = [chosen]
+        if not texts and (h := entry["row"].css_first("h2, h3, h4, h5")):  # a block's heading
+            texts = [t for t in [_clean_text(h)] if t]
         if not texts and entry["row"].tag == "tr":  # a table: the first cell of text
             texts = [t for td in entry["row"].css("td")
                      if (t := _clean_text(td)) and not _CZ_DATE.fullmatch(t)][:1]
@@ -545,15 +553,58 @@ def looks_like_board(board: Board) -> bool:
     """Most notices of a real board carry a date or an attachment; a page of category links
     or a menu does not."""
     n = len(board.notices)
-    if n == 0:
+    if n < 2:  # one dated link is as likely a stray news item as a board
         return False
     marked = sum(1 for x in board.notices if x.posted or x.documents)
     return marked >= max(1, n * 0.5)
 
 
+def looks_official(boards: list[Board]) -> bool:
+    """Most titles name what boards post (oznámení, vyhláška, rozpočet, …), not news."""
+    titles = [n.title for b in boards for n in b.notices]
+    return bool(titles) and sum(1 for t in titles if _BOARD_SECTION.search(_fold_cz(t))) >= (
+        len(titles) / 2)
+
+
 def category_links(board: Board) -> list[str]:
     """Undated links without attachments: on an index page, its categories."""
     return [x.url for x in board.notices if not x.posted and not x.documents][:30]
+
+
+# what a board's sections are called (Oznámení, Vyhlášky, Rozpočet, Usnesení, Záměry, …)
+_BOARD_SECTION = re.compile(
+    r"oznam|vyhlas|rozpo|usnes|zastupitel|verejn|desk|dokument|urad|zamer|smlouv|narizen|"
+    r"opatren|rizeni|stavebn|volb|ostatni|jinych|dso|svazek|mikroregion|finan|hospodar|"
+    r"zakazk|draz|exekuc|pozvank|zapis|ozv|poplat|uzemn|aktualni", re.I)
+
+
+def _fold_cz(text: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", text.lower())
+                   if not unicodedata.combining(c))
+
+
+def content_links(html: str, base: str) -> list[str]:
+    """Links in the page's content (outside menus and footer) to the board's sections: on a
+    board that lists only its categories, the categories. None from a site's home page."""
+    board_path = urlsplit(base).path.rstrip("/")
+    if not board_path:
+        return []
+    tree = LexborHTMLParser(html)
+    _strip(tree, _CHROME)
+    host, out = urlsplit(base).netloc, []
+    for a in tree.css("a[href]"):
+        href = unescape(a.attributes.get("href") or "").strip()
+        if not href or href.startswith(("mailto:", "javascript:", "#", "tel:")):
+            continue
+        url = urljoin(base, href).split("#")[0]
+        text = _clean_text(a)
+        if (urlsplit(url).netloc == host and url.rstrip("/") != base.rstrip("/")
+                and not _FILE.search(url) and not _PAGING.search(url)
+                and 2 <= len(text) <= 60 and not _JUNK.search(text)
+                and (_BOARD_SECTION.search(_fold_cz(text))
+                     or (board_path and urlsplit(url).path.startswith(board_path + "/")))):
+            out.append(url)
+    return list(dict.fromkeys(out))[:15]
 
 
 def decode(content: bytes, header_encoding: str | None) -> str:

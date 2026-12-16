@@ -301,3 +301,33 @@ def test_discovery_guesses_and_checks_sites_and_skips_documents_as_board_links()
     assert board_links("https://obec.cz/", home)[0] == "https://obec.cz/urad/uredni-deska/"
     assert _board_feed({"platform": "unknown", "board_url": "https://portal.mesto.cz/wab/eud/Eud.action"}) == (
         "ofn", "https://portal.mesto.cz/wab/eud/ODExportData.action")
+
+
+def test_short_years_notice_blocks_board_sections_and_news():
+    from uredni_desky.ofn import Board, Notice
+    from uredni_desky.webboards import content_links, looks_official, parse_generic
+
+    assert czech_date("14.12.26") == date(2026, 12, 14)
+    assert czech_date("verze 1.1.01") is None
+    drupal = """<table><tr><td><span>14.12.26</span></td><td><a href="/content/oop-uprava">OOP úprava
+    provozu</a></td></tr><tr><td>01.12.26</td><td><a href="/content/vodne">Vodné 2027</a></td></tr></table>"""
+    assert {n.posted for n in parse_generic(drupal, "https://obec.cz/edeska").notices} == {
+        date(2026, 12, 14), date(2026, 12, 1)}
+    blocks = "".join(f"""<div class="panel panel-report"><h4>Záměr prodeje p.č. {i}</h4>
+    <em>{i}. 11. 2025 13:09</em><table><tr><td>zamer.pdf</td><td>
+    <a href="/files/attachments/{i}/zamer.pdf">Zobrazit</a></td></tr></table></div>""" for i in (1, 2))
+    notices = parse_generic(blocks, "https://obec.cz/default/5288_oznameni").notices
+    assert sorted((n.title, n.posted) for n in notices) == [
+        ("Záměr prodeje p.č. 1", date(2025, 11, 1)), ("Záměr prodeje p.č. 2", date(2025, 11, 2))]
+    index = """<nav><a href="/kontakt">Kontakt</a></nav><div><a href="/default/5288_oznameni">Oznámení</a>
+    <a href="/default/5289_vyhlasky">Vyhlášky</a><a href="/fotogalerie">Fotogalerie</a></div>"""
+    assert content_links(index, "https://obec.cz/default/4940_uredni-deska") == [
+        "https://obec.cz/default/5288_oznameni", "https://obec.cz/default/5289_vyhlasky"]
+    assert content_links(index, "https://obec.cz/") == []
+
+    def board(*titles):
+        return [Board(page_url=None, operator_ico=None, notices=[
+            Notice(key=t, iri=None, url=t, title=t, posted=None, relevant_until=None,
+                   ref_number=None) for t in titles])]
+    assert looks_official(board("Pozvánka na zasedání zastupitelstva", "Návrh rozpočtu 2027"))
+    assert not looks_official(board("Prodej živých ryb", "Únik vody", "Betlém"))
