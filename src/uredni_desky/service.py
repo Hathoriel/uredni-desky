@@ -23,7 +23,7 @@ SNIPPET_CHARS = 400
 class DocumentRef(BaseModel):
     name: str | None
     url: str
-    text_status: str = Field(description="text, ocr (scanned, read by OCR), empty, skipped, "
+    text_status: str = Field(description="text, ocr (scanned, read by OCR), scan (waiting for OCR), empty, skipped, "
                                          "failed or pending")
 
 
@@ -68,6 +68,10 @@ class PlaceFilter(BaseModel):
 RECENCY_FLOOR = 0.6
 NEAR_FLOOR = 0.7  # weight of a notice at the edge of the radius
 PER_OFFICE = 3  # notices from one office before other offices get a turn
+READ_NOW_DOCS = 3  # unread documents get_notice fetches itself, per call
+READ_NOW_OCR_PAGES = 3  # of a scan, while an agent waits
+READ_CACHE_SIZE = 500
+_READ_CACHE: dict = {}  # document id -> Extracted, for a snapshot that cannot be written
 
 
 def _norm(text: str | None) -> str:
@@ -285,17 +289,70 @@ class NoticeService:
         hits = self._hits([notice_id])
         if not hits:
             return None
+        rows = self.store.db.execute(
+            "SELECT id, name, url, status, pages, text, text_z FROM documents WHERE notice_id=?"
+            " ORDER BY id", (notice_id,)).fetchall()
+        fresh = self._read_now(notice_id, rows)
         texts, budget = [], max_chars
-        for d in self.store.db.execute(
-                "SELECT name, url, status, pages, text, text_z FROM documents WHERE notice_id=?"
-                " ORDER BY id", (notice_id,)):
+        for d in rows:
+            entry = {"name": d["name"], "url": d["url"], "status": d["status"],
+                     "pages": d["pages"]}
             text = document_text(d) or ""
+            if d["id"] in fresh:
+                got = fresh[d["id"]]
+                text = got.text or ""
+                entry.update(status=got.status, pages=got.pages, read_now=True)
+                if got.status == "ocr" and got.pages and got.pages > READ_NOW_OCR_PAGES:
+                    entry["note"] = (f"scan: only the first {READ_NOW_OCR_PAGES} of {got.pages}"
+                                     " pages read now; the full text comes with the nightly run")
             part = text[:max(budget, 0)]
             budget -= len(part)
-            texts.append({"name": d["name"], "url": d["url"], "status": d["status"],
-                          "pages": d["pages"], "chars": len(text), "text": part,
-                          "truncated": len(part) < len(text)})
-        return NoticeDetail(**hits[0].model_dump(), document_texts=texts)
+            entry.update(chars=len(text), text=part, truncated=len(part) < len(text))
+            texts.append(entry)
+        hit = hits[0]
+        for ref in hit.documents:  # keep the summary in step with what was just read
+            for d in rows:
+                if d["id"] in fresh and d["url"] == ref.url and fresh[d["id"]].text:
+                    ref.text_status = fresh[d["id"]].status
+        return NoticeDetail(**hit.model_dump(), document_texts=texts)
+
+    def _read_now(self, notice_id: int, rows) -> dict:
+        """Documents the nightly run has not read yet, fetched and read now (a few, in
+        parallel). Never for notices addressed to a person or from courts: those are not
+        read at all. Kept in the store when it is writable, else in memory."""
+        if os.environ.get("UREDNI_DESKY_READ_NOW", "1") == "0":
+            return {}
+        waiting = [d for d in rows if d["status"] in ("pending", "scan")][:READ_NOW_DOCS]
+        if not waiting:
+            return {}
+        allowed = self.store.db.execute(
+            "SELECT 1 FROM notices n JOIN boards b ON b.id = n.board_id WHERE n.id=?"
+            + EXCLUDE_SQL, (notice_id,)).fetchone()
+        if not allowed:
+            return {}
+        out = {d["id"]: _READ_CACHE[d["id"]] for d in waiting if d["id"] in _READ_CACHE}
+        todo = [d for d in waiting if d["id"] not in out]
+        if todo:
+            from concurrent.futures import ThreadPoolExecutor
+
+            from .documents import read_now
+
+            with ThreadPoolExecutor(len(todo)) as pool:
+                results = pool.map(lambda d: read_now(d["url"], d["name"], READ_NOW_OCR_PAGES),
+                                   todo)
+                for d, got in zip(todo, results, strict=True):
+                    out[d["id"]] = got
+                    if got.status not in ("text", "ocr", "empty"):
+                        continue  # a timeout now is no reason to skip it tonight
+                    partial = got.status == "ocr" and (got.pages or 0) > READ_NOW_OCR_PAGES
+                    if self.readonly or partial:
+                        _READ_CACHE[d["id"]] = got
+                        while len(_READ_CACHE) > READ_CACHE_SIZE:
+                            _READ_CACHE.pop(next(iter(_READ_CACHE)))
+                    else:
+                        self.store.save_document(d["id"], status=got.status, text=got.text,
+                                                 pages=got.pages)
+        return out
 
     def boards(self, place: str | None = None, radius_km: float | None = None) -> list[BoardInfo]:
         ids = self.boards_for_place(place, radius_km)[0] if place else None

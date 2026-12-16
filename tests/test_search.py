@@ -277,3 +277,89 @@ def test_agent_feedback_appends_a_line(tmp_path, monkeypatch):
     [entry] = feedback.read(tmp_path)
     assert entry["outcome"] == "partial" and entry["notices_used"] == [1, 2]
     assert entry["problems"] == "radius failed"
+
+
+def _pending_notice(svc, title):
+    return svc.store.db.execute("SELECT n.id, d.id FROM notices n JOIN documents d"
+                                " ON d.notice_id = n.id WHERE n.title=?", (title,)).fetchone()
+
+
+def test_get_notice_reads_a_pending_document_now(service, monkeypatch):
+    from uredni_desky import documents
+    from uredni_desky import service as service_mod
+    from uredni_desky.documents import Extracted
+
+    monkeypatch.setenv("UREDNI_DESKY_READ_NOW", "1")
+    calls = []
+    monkeypatch.setattr(documents, "read_now",
+                        lambda url, name, pages: calls.append(url) or Extracted("text", "Kupní cena 500 Kč", 1))
+    nid, doc = _pending_notice(service, "Záměr prodeje pozemku")
+    detail = service.notice(nid)
+    assert detail.document_texts[0]["text"] == "Kupní cena 500 Kč"
+    assert detail.document_texts[0]["read_now"] is True
+    assert detail.documents[0].text_status == "text"
+    # writable store: kept, so the nightly run and the next call do not fetch it again
+    assert service.store.db.execute("SELECT status FROM documents WHERE id=?", (doc,)).fetchone()[0] == "text"
+    service.notice(nid)
+    assert len(calls) == 1 and not service_mod._READ_CACHE
+
+
+def test_get_notice_on_a_snapshot_keeps_what_it_read_in_memory(service, monkeypatch):
+    from uredni_desky import documents
+    from uredni_desky import service as service_mod
+    from uredni_desky.documents import Extracted
+
+    monkeypatch.setenv("UREDNI_DESKY_READ_NOW", "1")
+    monkeypatch.setattr(service_mod, "_READ_CACHE", {})
+    calls = []
+    monkeypatch.setattr(documents, "read_now",
+                        lambda url, name, pages: calls.append(url) or Extracted("ocr", "sken", 9))
+    service.readonly = True
+    nid, doc = _pending_notice(service, "Záměr prodeje pozemku")
+    first = service.notice(nid).document_texts[0]
+    assert first["status"] == "ocr" and "first 3 of 9 pages" in first["note"]
+    service.notice(nid)
+    assert len(calls) == 1
+    assert service.store.db.execute("SELECT status FROM documents WHERE id=?", (doc,)).fetchone()[0] == "pending"
+
+
+def test_get_notice_never_fetches_documents_addressed_to_a_person(service, monkeypatch):
+    from uredni_desky import documents
+
+    monkeypatch.setenv("UREDNI_DESKY_READ_NOW", "1")
+    monkeypatch.setattr(documents, "read_now", lambda *a: pytest.fail("fetched"))
+    nid, _ = _pending_notice(service, "Záměr prodeje pozemku")
+    with service.store.db:
+        service.store.db.execute("UPDATE notices SET personal=1 WHERE id=?", (nid,))
+    assert service.notice(nid).document_texts[0]["status"] == "pending"
+
+
+def test_scan_stays_a_scan_without_tesseract(tmp_path, monkeypatch):
+    from uredni_desky import documents
+
+    pdf = tmp_path / "scan.pdf"  # one page, no text at all
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>"]
+    out, offsets = b"%PDF-1.4\n", []
+    for i, o in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + o + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 4\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % o for o in offsets)
+    out += b"trailer << /Size 4 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF" % xref
+    pdf.write_bytes(out)
+    real = documents.shutil.which
+    monkeypatch.setattr(documents.shutil, "which",
+                        lambda cmd: None if cmd == "tesseract" else real(cmd))
+    assert extract(pdf, ".pdf", ocr=True).status == "scan"
+
+
+def test_pending_queue_is_newest_first_ignoring_impossible_dates(service):
+    rows = service.store.db.execute("SELECT id FROM notices ORDER BY id").fetchall()
+    with service.store.db:
+        for (nid,), posted in zip(rows, ["5201-05-16", "2026-12-01", "2026-12-10"], strict=True):
+            service.store.db.execute("UPDATE notices SET posted=? WHERE id=?", (posted, nid))
+    order = [service.store.db.execute("SELECT n.posted FROM documents d JOIN notices n"
+                                      " ON n.id=d.notice_id WHERE d.id=?", (r["id"],)).fetchone()[0]
+             for r in service.store.pending_documents()]
+    assert order == ["2026-12-10", "5201-05-16"]  # a mistyped year does not jump the queue

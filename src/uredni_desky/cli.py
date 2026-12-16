@@ -191,7 +191,7 @@ def index():
 
 @app.command()
 def update(
-    documents_limit: int = typer.Option(5000, help="Attachments to fetch in this run."),
+    documents_limit: int = typer.Option(50_000, help="Attachments to fetch in this run."),
     ocr_limit: int = typer.Option(300, help="Scans to OCR in this run."),
     publish_after: bool = typer.Option(False, "--publish",
                                        help="Then upload a snapshot to the hosted server."),

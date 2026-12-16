@@ -77,8 +77,8 @@ def _pdf_pages(path: Path) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def _ocr_pdf(path: Path, pages: int) -> str:
-    last = min(pages, OCR_MAX_PAGES)
+def _ocr_pdf(path: Path, pages: int, max_pages: int = OCR_MAX_PAGES) -> str:
+    last = min(pages, max_pages)
     with tempfile.TemporaryDirectory() as tmp:
         _run(["pdftoppm", "-r", str(OCR_DPI), "-gray", "-png", "-l", str(last), str(path),
               f"{tmp}/p"], timeout=300)
@@ -88,24 +88,27 @@ def _ocr_pdf(path: Path, pages: int) -> str:
     return "\n\n".join(texts)
 
 
-def extract(path: Path, suffix: str, ocr: bool = True) -> Extracted:
+def extract(path: Path, suffix: str, ocr: bool = True,
+            ocr_max_pages: int = OCR_MAX_PAGES) -> Extracted:
     try:
         if suffix == ".pdf":
             pages = _pdf_pages(path)
             text = _clean(_run(["pdftotext", "-enc", "UTF-8", str(path), "-"]))
             if pages and len(text) >= SCAN_CHARS_PER_PAGE * pages:
                 return Extracted("text", text, pages)
-            if pages and not ocr:  # a scan: keep what text there is, OCR in a later pass
+            if pages and (not ocr or not shutil.which("tesseract")):
+                # a scan: keep what text there is, OCR in a later pass (also when Tesseract is
+                # missing, so a broken install never marks scans as empty for good)
                 return Extracted("scan", text or None, pages)
-            if pages and shutil.which("tesseract"):
-                ocr_text = _clean(_ocr_pdf(path, pages))
+            if pages:
+                ocr_text = _clean(_ocr_pdf(path, pages, ocr_max_pages))
                 if len(ocr_text) > len(text):
                     return Extracted("ocr", ocr_text, pages)
             return Extracted("text" if text else "empty", text or None, pages)
         if suffix in WORD_TYPES and shutil.which("textutil"):
             text = _clean(_run(["textutil", "-convert", "txt", "-stdout", str(path)]))
             return Extracted("text" if text else "empty", text or None)
-        if suffix in IMAGE_TYPES and not ocr:
+        if suffix in IMAGE_TYPES and (not ocr or not shutil.which("tesseract")):
             return Extracted("scan", pages=1)
         if suffix in IMAGE_TYPES and shutil.which("tesseract"):
             text = _clean(_run(_tesseract(path)))
@@ -146,6 +149,47 @@ def guess_suffix(head: bytes, content_type: str | None, name: str | None, url: s
         if ext:
             return ext
     return ""
+
+
+READ_NOW_TIMEOUT = httpx.Timeout(15, connect=8)
+READ_NOW_MAX_BYTES = 15_000_000
+
+
+def read_now(url: str, name: str | None, ocr_max_pages: int = 3) -> Extracted:
+    """One document fetched and read while an agent waits (get_notice on a pending document).
+
+    Short timeouts, a smaller size cap and OCR of the first pages only, so one call stays
+    within seconds; the nightly run still reads everything in full.
+    """
+    import ssl
+
+    import truststore
+
+    from .sources import USER_AGENT
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "doc"
+        try:
+            with httpx.Client(follow_redirects=True, timeout=READ_NOW_TIMEOUT,
+                              headers={"user-agent": USER_AGENT},
+                              verify=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)) as http, \
+                    http.stream("GET", url) as r:
+                if r.status_code >= 400:
+                    return Extracted("failed", error=f"HTTP {r.status_code}")
+                size = 0
+                with path.open("wb") as f:
+                    for chunk in r.iter_bytes():
+                        size += len(chunk)
+                        if size > READ_NOW_MAX_BYTES:
+                            return Extracted("skipped", error="too large to read now")
+                        f.write(chunk)
+                content_type = r.headers.get("content-type")
+        except (httpx.HTTPError, httpx.InvalidURL, OSError) as e:
+            return Extracted("failed", error=f"{type(e).__name__}: {e}"[:300])
+        with path.open("rb") as f:
+            head = f.read(8)
+        return extract(path, guess_suffix(head, content_type, name, url),
+                       ocr_max_pages=ocr_max_pages)
 
 
 async def process_documents(

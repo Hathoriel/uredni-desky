@@ -257,7 +257,9 @@ class Store:
             " ON n.id = d.notice_id JOIN boards b ON b.id = n.board_id"
             " WHERE d.status=? AND n.removed_at IS NULL"
             + ("" if include_personal else EXCLUDE_SQL)
-            + " ORDER BY n.posted DESC, d.id"
+            # newest first; a mistyped date far in the future (5201-05-16) does not jump the queue
+            + " ORDER BY CASE WHEN n.posted > date('now', '+1 day') THEN '' ELSE n.posted END"
+            " DESC, d.id"
         )
         if limit:
             sql += f" LIMIT {int(limit)}"

@@ -22,7 +22,7 @@ from .store import Store
 
 BOARDS_EVERY = timedelta(days=7)  # the catalog dump is ~200 MB; new boards appear rarely
 DISCOVER_EVERY = timedelta(days=30)  # municipal websites (6 000 sites, ~10 minutes)
-DOCUMENTS_PER_RUN = 100_000  # all new attachments; the first fill takes ~10 hours
+DOCUMENTS_PER_RUN = 50_000  # ~5 hours; newest first, so a backlog never delays fresh notices
 OCR_PER_RUN = 300
 ARCHIVE_AFTER = timedelta(days=30)  # text of notices taken down this long ago is compressed
 
