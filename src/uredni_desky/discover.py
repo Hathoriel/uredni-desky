@@ -323,6 +323,10 @@ def _board_feed(r: dict) -> tuple[str, str] | None:
         from .webboards import galileo_full_list
 
         return p, galileo_full_list(url)
+    for link in r.get("external", []):  # a page that only points to a hosted board
+        for pattern, fmt, feed in EXTERNAL:
+            if (m := pattern.match(link)) and p not in ("galileo", "galileo2"):
+                return fmt, feed(m[0])
     if p in ("galileo", "vismo"):
         return p, url
     if p == "vismo-guarded":  # older vismo behind a click-through page (see vismo_unlock)

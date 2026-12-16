@@ -15,6 +15,7 @@ opens their detail page (`detail_documents`).
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 import unicodedata
@@ -327,6 +328,10 @@ _ROW_TAGS = ("li", "tr", "article", "dd", "p", "h2", "h3", "h4")
 _PAGING = re.compile(r"[?&](page|strana|start|offset|p)=\d+|/strana-\d+|/page/\d+", re.I)
 
 
+# "Úřední deska aktuálně neobsahuje žádné dokumenty": a board, empty today
+_EMPTY_BOARD = re.compile(r"(deska|desce)[^.]{0,40}(neobsahuje|nejsou)[^.]{0,30}zadn|"
+                          r"zadne (dokumenty|zaznamy|vyvesene)|nebyly nalezeny zadne", re.I)
+_HOSTED_NOTICE = re.compile(r"ginis\.cloud/.*[?&]id=|/eud/|urednideska\.|e-obec\.cz|alis\.cz", re.I)
 _LIGHT_CHROME = "footer, nav, [class*=cookie], [id*=cookie], [class*=breadcrumb]"
 
 
@@ -337,7 +342,8 @@ def _strip(tree, selector: str) -> None:
             node.decompose()
 
 
-_ITEM_CLASS = re.compile(r"item|card|post|entry|record|zaznam|notice|panel-|report", re.I)
+_ITEM_CLASS = re.compile(r"(^|[\s_-])(item|card|post|entry|record|zaznam|notice|report)([\s_-]|$)"
+                         r"|panel-", re.I)
 
 
 def _row(node, owns):
@@ -347,16 +353,17 @@ def _row(node, owns):
     block around the link that holds no other notice's link."""
     first, hops, cur = None, 0, node.parent
     while cur is not None and hops < 8 and cur.tag not in ("body", "main"):
-        if cur.tag in _ROW_TAGS or _ITEM_CLASS.search(cur.attributes.get("class") or ""):
+        candidate = cur.tag in _ROW_TAGS or _ITEM_CLASS.search(cur.attributes.get("class") or "")
+        if candidate or first is not None:
             n = len(_CZ_DATE.findall(cur.text()))
             if n > 4:  # a layout table or list holding them all
                 break
+            if first is not None and not owns(cur):
+                return first
             if first is None:
                 first = cur
             if n:
                 return cur
-            if not owns(cur):
-                return first
         cur, hops = cur.parent, hops + 1
     if first is not None:
         return first
@@ -441,6 +448,8 @@ def _parse_generic(html: str, base: str, chrome: str) -> Board:
         path = parts.path.rstrip("/")
         if _FILE.search(url):
             kind = "file"
+        elif parts.netloc != host and board_path and _HOSTED_NOTICE.search(url):
+            kind = "loose"  # a notice kept by a hosted board (GINIS cloud), if its row is dated
         elif parts.netloc != host or _PAGING.search(url) or path == "" or (
                 path == board_path and (not parts.query or parts.query == base_query)):
             continue
@@ -526,9 +535,18 @@ def _parse_generic(html: str, base: str, chrome: str) -> Board:
         key = entry["detail"] or (entry["loose"] if not entry["files"] or entry["texts"] == []
                                   and entry["loose"] else None) or next(iter(entry["files"]))
         docs = tuple(Document(url=u, name=n) for u, n in entry["files"].items())
-        out.setdefault(key, Notice(key=key, iri=None, url=key, title=title[:500], posted=posted,
-                                   relevant_until=until, ref_number=None, documents=docs))
+        if key in out:  # the same notice linked from two blocks (an icon, then its title)
+            prev = out[key]
+            out[key] = dataclasses.replace(
+                prev, title=max(prev.title, title[:500], key=len),
+                posted=prev.posted or posted, relevant_until=prev.relevant_until or until,
+                documents=prev.documents + tuple(d for d in docs if d not in prev.documents))
+            continue
+        out[key] = Notice(key=key, iri=None, url=key, title=title[:500], posted=posted,
+                          relevant_until=until, ref_number=None, documents=docs)
     if not out:
+        if _EMPTY_BOARD.search(_fold_cz(tree.body.text() if tree.body else "")):
+            return Board(page_url=base, operator_ico=None, notices=[])
         raise NotABoard("no notices recognised on the page")
     return Board(page_url=base, operator_ico=None, notices=list(out.values()))
 
@@ -583,6 +601,26 @@ def _fold_cz(text: str) -> str:
                    if not unicodedata.combining(c))
 
 
+def agovernment_parts(html: str, url: str) -> str | None:
+    """aGovernment sites load a page's content by script from /user/gen/incl/urad/<page>.php:
+    its address."""
+    if "ajax-ou_new" not in html:
+        return None
+    parts = urlsplit(url)
+    page = parts.path.rstrip("/").rsplit("/", 1)[-1]
+    return urlunsplit(parts._replace(path=f"/user/gen/incl/urad/{page}.php", query=""))
+
+
+def agovernment_list(fragment: str, url: str) -> str | None:
+    """The board's full list (search-all.php?rsvelikost=tableinline…), linked from its
+    content fragment."""
+    if m := re.search(r'href="([^"]*search-all\.php\?[^"]*rsvelikost=tableinline[^"]*)"',
+                      fragment):
+        root = urlunsplit(urlsplit(url)._replace(path="/", query="", fragment=""))
+        return urljoin(root, unescape(m[1]))  # the site's <base> is its root
+    return None
+
+
 def content_links(html: str, base: str) -> list[str]:
     """Links in the page's content (outside menus and footer) to the board's sections: on a
     board that lists only its categories, the categories. None from a site's home page."""
@@ -605,6 +643,23 @@ def content_links(html: str, base: str) -> list[str]:
                      or (board_path and urlsplit(url).path.startswith(board_path + "/")))):
             out.append(url)
     return list(dict.fromkeys(out))[:15]
+
+
+def sub_links(html: str, base: str) -> list[str]:
+    """Pages under the board's address linked anywhere on it, menus included ("Aktuální
+    úřední deska" under "Úřední deska"); current ones first, archives left out."""
+    board_path = urlsplit(base).path.rstrip("/")
+    if not board_path:
+        return []
+    host, out = urlsplit(base).netloc, []
+    for href in re.findall(r'href="([^"]+)"', html):
+        url = urljoin(base, unescape(href)).split("#")[0]
+        parts = urlsplit(url)
+        if (parts.netloc == host and parts.path.rstrip("/").startswith(board_path + "/")
+                and not _FILE.search(url) and not re.search(r"archiv", url, re.I)):
+            out.append(url)
+    out = list(dict.fromkeys(out))
+    return sorted(out, key=lambda u: "aktu" not in u.lower())[:10]
 
 
 def decode(content: bytes, header_encoding: str | None) -> str:

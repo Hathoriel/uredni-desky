@@ -23,6 +23,8 @@ from .store import PERSONAL_DATA_PUBLISHERS, Store, now
 from .webboards import (
     MAX_PAGES,
     NEEDS_DETAIL,
+    agovernment_list,
+    agovernment_parts,
     category_links,
     content_links,
     detail_documents,
@@ -30,6 +32,7 @@ from .webboards import (
     looks_like_board,
     looks_official,
     parse_web,
+    sub_links,
     vismo_by_date,
     vismo_pages,
     vismo_unlock,
@@ -94,6 +97,13 @@ async def fetch_web_board(http: httpx.AsyncClient, fmt: str, url: str, known: se
         r = await _get(http, url)
     if r.status_code >= 400:
         return f"http_{r.status_code}", None, f"HTTP {r.status_code}"
+    if fmt == "generic" and (part := agovernment_parts(r.text, str(r.url))):
+        # aGovernment: the page is filled by script; its list is a page of its own
+        fragment = await _get(http, part)
+        if fragment.status_code < 400 and (full := agovernment_list(fragment.text, str(r.url))):
+            listed = await _get(http, full)
+            if listed.status_code < 400:
+                r = listed
     if len(r.content) > MAX_FEED_BYTES:
         return "error", None, f"page too large ({len(r.content)} B)"
     pages = [r]
@@ -111,14 +121,18 @@ async def fetch_web_board(http: httpx.AsyncClient, fmt: str, url: str, known: se
     except NotABoard as e:
         if fmt != "generic":
             return "not_a_board", None, f"NotABoard: {e}"[:300]
-        boards = [Board(page_url=str(pages[0].url), operator_ico=None, notices=[])]
-    if fmt == "generic" and not looks_like_board(boards[0]):
+        boards, unread = [Board(page_url=str(pages[0].url), operator_ico=None, notices=[])], True
+    else:
+        unread = False
+    empty = fmt == "generic" and not unread and not boards[0].notices  # says it is empty
+    if fmt == "generic" and not empty and not looks_like_board(boards[0]):
         # a board embedded from another service, or an index of categories: read each
         # frame, or category page, one level down
         found = []
         page_html, page_base = pages[0].text, str(pages[0].url)
         links = dict.fromkeys([*iframe_links(page_html, page_base), *category_links(boards[0]),
-                               *content_links(page_html, page_base)])
+                               *content_links(page_html, page_base),
+                               *sub_links(page_html, page_base)])
         for link in list(links)[:MAX_PAGES]:
             try:
                 sub = await _get(http, link)

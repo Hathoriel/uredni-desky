@@ -331,3 +331,30 @@ def test_short_years_notice_blocks_board_sections_and_news():
                    ref_number=None) for t in titles])]
     assert looks_official(board("Pozvánka na zasedání zastupitelstva", "Návrh rozpočtu 2027"))
     assert not looks_official(board("Prodej živých ryb", "Únik vody", "Betlém"))
+
+
+def test_agovernment_empty_boards_sub_pages_and_utility_classes():
+    from uredni_desky.webboards import (
+        agovernment_list,
+        agovernment_parts,
+        parse_generic,
+        sub_links,
+    )
+
+    page = '<script src="/assets/js/640/ajax-ou_new.js"></script>'
+    assert agovernment_parts(page, "https://www.oznice.cz/urad/uredni-deska/") == (
+        "https://www.oznice.cz/user/gen/incl/urad/uredni-deska.php")
+    fragment = '<a href="search-all.php?rsvelikost=tableinline&amp;rstext=all&amp;item=3&amp;rstema=4">x</a>'
+    assert agovernment_list(fragment, "https://www.oznice.cz/urad/uredni-deska/") == (
+        "https://www.oznice.cz/search-all.php?rsvelikost=tableinline&rstext=all&item=3&rstema=4")
+    empty = "<main><h1>Úřední deska</h1><p>Úřední deska aktuálně neobsahuje žádné dokumenty.</p></main>"
+    assert parse_generic(empty, "https://obec.cz/urad/uredni-deska/").notices == []
+    menu = """<nav><a href="/uredni-deska/archiv-uredni-desky">Archiv</a>
+    <a href="/uredni-deska/aktualni-uredni-deska">Aktuální úřední deska</a></nav>"""
+    assert sub_links(menu, "https://obec.cz/uredni-deska") == [
+        "https://obec.cz/uredni-deska/aktualni-uredni-deska"]
+    tailwind = "".join(f"""<div class="grid border-b"><div><span>Vyvěšeno od:</span><span> {d}. 12. 2026 </span></div>
+    <div class="flex justify-between items-start"><a href="/uredni-deska/n{d}"> Oznámení {d} </a></div></div>"""
+                       for d in (14, 15))
+    assert sorted(n.posted for n in parse_generic(tailwind, "https://obec.cz/uredni-deska/").notices) == [
+        date(2026, 12, 14), date(2026, 12, 15)]
