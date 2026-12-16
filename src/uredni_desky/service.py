@@ -302,6 +302,8 @@ class NoticeService:
                 got = fresh[d["id"]]
                 text = got.text or ""
                 entry.update(status=got.status, pages=got.pages, read_now=True)
+                if got.error:  # e.g. the office's server did not answer: say so, not just "failed"
+                    entry["error"] = got.error
                 if got.status == "ocr" and got.pages and got.pages > READ_NOW_OCR_PAGES:
                     entry["note"] = (f"scan: only the first {READ_NOW_OCR_PAGES} of {got.pages}"
                                      " pages read now; the full text comes with the nightly run")

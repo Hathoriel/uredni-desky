@@ -378,3 +378,18 @@ def test_sideways_page_is_turned_upright(tmp_path):
     assert data.startswith(b"P5\n2 3\n255\n")
     turned = np.frombuffer(data[len(b"P5\n2 3\n255\n"):], np.uint8).reshape(3, 2)
     assert turned.tolist() == np.rot90(page, -1).tolist()  # clockwise
+
+
+def test_get_notice_says_why_reading_now_failed(service, monkeypatch):
+    from uredni_desky import documents
+    from uredni_desky.documents import Extracted
+
+    monkeypatch.setenv("UREDNI_DESKY_READ_NOW", "1")
+    monkeypatch.setattr(documents, "read_now",
+                        lambda *a: Extracted("failed", error="ConnectTimeout: handshake"))
+    nid, doc = _pending_notice(service, "Záměr prodeje pozemku")
+    entry = service.notice(nid).document_texts[0]
+    assert entry["status"] == "failed" and entry["error"].startswith("ConnectTimeout")
+    # a server that is down now is tried again tonight
+    assert service.store.db.execute("SELECT status FROM documents WHERE id=?",
+                                    (doc,)).fetchone()[0] == "pending"
