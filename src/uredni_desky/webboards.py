@@ -319,7 +319,10 @@ def parse_web(fmt: str, content: bytes, base: str, encoding: str | None = None) 
 
 _GENERIC_WORDS = re.compile(
     r"^(st[aá]hnout( soubor)?|download|pdf|docx?|v[ií]ce( informac[ií])?|[cč][ií]st d[aá]l|cel[yý] [cč]l[aá]nek|detail|zobrazit|otev[rř][ií]t"
-    r"|p[rř][ií]loh[ay]?|dokument|soubor|zde|odkaz|n[aá]hled|\d{4}|\W*)$", re.I)
+    r"|p[rř][ií]loh[ay]?|dokument|soubor|zde|odkaz|n[aá]hled|\d{4}|\W*"
+    r"|(soubor ke sta[žz]en[ií]\W*)?(pdf|docx?|odt|rtf|xlsx?|ods|zip)\W*[\d.,]+\s*[kmg]?i?b)$", re.I)  # "PDF [3,26 MB]"
+# a link to a file whose address does not say so: "Stáhnout soubor: PDF [3 MB] - name"
+_FILE_TITLE = re.compile(r"^(st[aá]hnout soubor|soubor ke st)", re.I)
 _JUNK = re.compile(r"ochran\w* osobn|gdpr|prohl[aá][sš]en[ií] o p[rř][ií]stupnosti|"
                    r"ochrana-osobnich|prohlaseni-o-ochrane|skip to|p[rř]ej[ií]t na|archi[vů]|registrace|hled[aá]n[ií]|rss|"
                    r"p[rř]ihl[aá]sit|cookies|tisk|mapa str[aá]nek|^dal[sš][ií]|^p[rř]edchoz", re.I)
@@ -346,22 +349,25 @@ _ITEM_CLASS = re.compile(r"(^|[\s_-])(item|card|post|entry|record|zaznam|notice|
                          r"|panel-", re.I)
 
 
-def _row(node, owns):
+def _row(node, owns, base_url=""):
     """The list item, table row or paragraph a link sits in: its notice's text. When that
     holds no date (a list of files under the notice's heading), the nearest enclosing block
     that does and holds no other notice's link. In a layout of plain <div>s, the largest
     block around the link that holds no other notice's link."""
-    first, hops, cur = None, 0, node.parent
+    first, hops, cur, group = None, 0, node.parent, set()
     while cur is not None and hops < 8 and cur.tag not in ("body", "main"):
         candidate = cur.tag in _ROW_TAGS or _ITEM_CLASS.search(cur.attributes.get("class") or "")
         if candidate or first is not None:
             n = len(_CZ_DATE.findall(cur.text()))
             if n > 4:  # a layout table or list holding them all
                 break
-            if first is not None and not owns(cur):
+            if first is not None and not owns(cur, group):
                 return first
             if first is None:
                 first = cur
+                # the other files of the list it sits in belong to the same notice
+                group = {urljoin(base_url, unescape(x.attributes.get("href") or "")).split("#")[0]
+                         for x in (cur.parent.css("a[href]") if cur.tag == "li" and cur.parent else [])}
             if n:
                 return cur
         cur, hops = cur.parent, hops + 1
@@ -446,7 +452,7 @@ def _parse_generic(html: str, base: str, chrome: str) -> Board:
         url = urljoin(base, href).split("#")[0]
         parts = urlsplit(url)
         path = parts.path.rstrip("/")
-        if _FILE.search(url):
+        if _FILE.search(url) or _FILE_TITLE.match(a.attributes.get("title") or ""):
             kind = "file"
         elif parts.netloc != host and board_path and _HOSTED_NOTICE.search(url):
             kind = "loose"  # a notice kept by a hosted board (GINIS cloud), if its row is dated
@@ -468,21 +474,24 @@ def _parse_generic(html: str, base: str, chrome: str) -> Board:
     def owns(url):
         own = pages | files if url in files else pages
 
-        def check(node):
-            return len(_CZ_DATE.findall(node.text())) <= 4 and all(u == url or u not in own
+        def check(node, group=frozenset()):
+            return len(_CZ_DATE.findall(node.text())) <= 4 and all(
+                u == url or u not in own or (u in files and u in group)
                        for u in (urljoin(base, unescape(x.attributes.get("href") or ""))
                                  .split("#")[0] for x in node.css("a[href]")))
         return check
 
     notices: dict[int, dict] = {}  # by row
     for a, url, kind in links:
-        row = _row(a, owns(url))
+        row = _row(a, owns(url), base)
         entry = notices.setdefault(row.mem_id, {"row": row, "detail": None, "loose": None,
                                                 "detail_len": 0, "loose_len": 0, "files": {}, "texts": [], "loose_texts": []})
         text = _clean_text(a)
         if kind == "file":
             named = text if text and not _GENERIC_WORDS.match(text.strip("[]() ")) else None
-            entry["files"].setdefault(url, named or a.attributes.get("title") or text or None)
+            hint = re.sub(r"^st[aá]hnout soubor:\s*(.*?\]\s*-\s*)?", "",
+                          a.attributes.get("title") or "", flags=re.I).strip()
+            entry["files"].setdefault(url, named or hint or text or None)
         elif entry[kind] is None or len(text) > entry[kind + "_len"]:
             # of a row's links to pages, the notice's is the one with the longest text (not
             # the file number's)

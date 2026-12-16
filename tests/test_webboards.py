@@ -10,6 +10,7 @@ from uredni_desky.webboards import (
     detail_documents,
     galileo_full_list,
     parse_galileo,
+    parse_generic,
     parse_rss,
     parse_vismo,
     vismo_by_date,
@@ -358,3 +359,30 @@ def test_agovernment_empty_boards_sub_pages_and_utility_classes():
                        for d in (14, 15))
     assert sorted(n.posted for n in parse_generic(tailwind, "https://obec.cz/uredni-deska/").notices) == [
         date(2026, 12, 14), date(2026, 12, 15)]
+
+
+def test_generic_file_label_link_takes_title_from_first_cell():
+    html = """<html><body><h1>Úřední deska</h1><table>
+    <tr><th>Název dokumentu</th><th>Odbor</th><th>Vyvěšeno</th><th>Sejmutí</th><th>Příloha</th></tr>
+    <tr><td>Oznámení o vydání právního předpisu</td><td>Město</td><td>15.12.2026</td><td>04.01.2027</td>
+    <td><a href="/media/uredni-deska.php?id=1&amp;h=a" title="Stáhnout soubor: PDF&nbsp;[274&nbsp;kB] - Oznámení">PDF&nbsp;[274,8&nbsp;kB]</a></td></tr>
+    <tr><td>Veřejná vyhláška o zahájení řízení</td><td>Úřad</td><td>16.12.2026</td><td>04.01.2027</td>
+    <td><a href="/media/uredni-deska.php?id=2&amp;h=b" title="Stáhnout soubor: PDF&nbsp;[3,26&nbsp;MB] - Vyhláška">PDF&nbsp;[3,26&nbsp;MB]</a></td></tr>
+    </table></body></html>"""
+    board = parse_generic(html, "https://www.example.cz/mestsky-urad/uredni-deska")
+    titles = {n.title for n in board.notices}
+    assert titles == {"Oznámení o vydání právního předpisu", "Veřejná vyhláška o zahájení řízení"}
+    assert all(n.documents for n in board.notices)
+
+
+def test_generic_row_with_list_of_files_is_one_notice():
+    html = """<html><body><h1>Úřední deska</h1><table>
+    <tr><td>2.6.2021</td><td>17.6.2021</td><td>Návrh závěrečného účtu VAK Znojemsko za rok 2020</td>
+    <td><ul class="files"><li><a href="/uredni-deska/urednideska/50?task=download"><span>pdf</span></a> [83 kB]</li>
+    <li><a href="/uredni-deska/urednideska/52?task=download"><span>pdf</span></a> [86 kB]</li></ul></td></tr>
+    <tr><td>3.6.2021</td><td>18.6.2021</td><td>Rozpočtové opatření č. 3</td>
+    <td><ul class="files"><li><a href="/uredni-deska/urednideska/60?task=download"><span>pdf</span></a> [90 kB]</li></ul></td></tr>
+    </table></body></html>"""
+    board = parse_generic(html, "https://www.example.cz/uredni-deska")
+    by_title = {n.title: len(n.documents) for n in board.notices}
+    assert by_title == {"Návrh závěrečného účtu VAK Znojemsko za rok 2020": 2, "Rozpočtové opatření č. 3": 1}
