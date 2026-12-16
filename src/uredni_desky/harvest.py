@@ -17,6 +17,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
+from .discover import board_links
 from .http import client
 from .ofn import Board, NotABoard, parse_board
 from .store import PERSONAL_DATA_PUBLISHERS, Store, now
@@ -87,9 +88,13 @@ async def fetch_web_board(http: httpx.AsyncClient, fmt: str, url: str, known: se
     """A board that is a web page (or its RSS): the list, its further pages, and the detail
     pages of notices not seen before, for their attachments."""
     if fmt == "vismo" and urlsplit(url).path in ("", "/"):
-        # a vismo site whose board link discovery did not find: the board's usual addresses
-        for path in ("/uredni-deska", "/vismo/zobraz_dok.asp?ud=1"):
-            r = await _get(http, urljoin(url, path))
+        # a vismo site whose board link discovery did not find: a board link on the home
+        # page (older vismo numbers its boards, ud=2 is common), then the usual addresses
+        home = await _get(http, url)
+        found = board_links(str(home.url), home.text) if home.status_code < 400 else []
+        for link in [*found[:3], *(urljoin(url, p)
+                                   for p in ("/uredni-deska", "/vismo/zobraz_dok.asp?ud=1"))]:
+            r = await _get(http, link)
             if r.status_code < 400 and ("site_board" in r.text or "urd-line" in r.text
                                         or 'class="ud' in r.text):
                 break

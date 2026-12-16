@@ -66,6 +66,11 @@ def load_municipalities() -> list[dict]:
              "web": x["web"] or None} for x in rows]
 
 
+def is_site_root(url: str) -> bool:
+    parts = urlsplit(url)
+    return parts.path in ("", "/") and not parts.query
+
+
 def board_links(page_url: str, html: str) -> list[str]:
     """Links that lead to the notice board, best first: by text, then by URL."""
     by_text, by_url = [], []
@@ -77,6 +82,10 @@ def board_links(page_url: str, html: str) -> list[str]:
         text = re.sub(r"\s+", " ", unescape(_TAGS.sub(" ", inner))).strip()
         if _FILE.search(url):
             continue  # a document posted on the board, not the board
+        if url.rstrip("/") == page_url.split("#")[0].rstrip("/") or is_site_root(url):
+            # the logo or a home link whose text mentions the board ("Obec X – úřední
+            # deska, ..."): the home page is not the board
+            continue
         if _BOARD_TEXT.search(text) and len(text) <= 60:  # a menu item, not a notice title
             by_text.append(url)
         elif _BOARD_URL.search(url):

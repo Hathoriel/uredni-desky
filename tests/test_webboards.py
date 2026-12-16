@@ -386,3 +386,13 @@ def test_generic_row_with_list_of_files_is_one_notice():
     board = parse_generic(html, "https://www.example.cz/uredni-deska")
     by_title = {n.title: len(n.documents) for n in board.notices}
     assert by_title == {"Návrh závěrečného účtu VAK Znojemsko za rok 2020": 2, "Rozpočtové opatření č. 3": 1}
+
+
+def test_board_link_is_never_the_home_page():
+    # the logo / home link often carries the board in its text or title; following it made
+    # the home page (news, events) the "board" of ~200 municipalities
+    html = """<a href="/"><span>Obec Býkovice</span> úřední deska, aktuality</a>
+    <a href="https://www.obecbykovice.cz/#main">Úřední deska</a>
+    <a href="/vismo/zobraz_dok.asp?ud=2">Úřední deska</a>"""
+    assert board_links("https://www.obecbykovice.cz/", html) == [
+        "https://www.obecbykovice.cz/vismo/zobraz_dok.asp?ud=2"]
