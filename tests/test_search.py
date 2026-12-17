@@ -393,3 +393,128 @@ def test_get_notice_says_why_reading_now_failed(service, monkeypatch):
     # a server that is down now is tried again tonight
     assert service.store.db.execute("SELECT status FROM documents WHERE id=?",
                                     (doc,)).fetchone()[0] == "pending"
+
+
+@pytest.fixture
+def namesakes(tmp_path):
+    """Two Rudices, a town and a district both called Blansko, an SZPI branch."""
+    store = Store(tmp_path / "desky.sqlite")
+    rows = [("rud-bk", "Rudice", "Blansko", "Jihomoravský kraj", 388),
+            ("rud-uh", "Rudice", "Uherské Hradiště", "Zlínský kraj", 70),
+            ("blansko", "Blansko", "Blansko", "Jihomoravský kraj", 92),
+            ("adamov", "Adamov", "Blansko", "Jihomoravský kraj", 76)]
+    store.upsert_boards([{"id": i, "title": "Úřední deska", "publisher": o,
+                          "feed_url": f"https://x/{i}"} for i, o, *_ in rows])
+    with store.db:
+        for i, obec, okres, kraj, n in rows:
+            store.db.execute("UPDATE boards SET obec=?, okres=?, kraj=?, notice_count=?"
+                             " WHERE id=?", (obec, okres, kraj, n, i))
+    return NoticeService(tmp_path)
+
+
+def test_bare_name_is_the_municipality_not_the_district(namesakes):
+    ids, pf = namesakes.boards_for_place("Blansko")
+    assert ids == {"blansko"}
+    assert pf.name == "Blansko, okres Blansko"
+    assert {"query": "okres Blansko", "boards": 3} in pf.other_candidates
+    ids, _ = namesakes.boards_for_place("okres Blansko")
+    assert ids == {"blansko", "rud-bk", "adamov"}
+
+
+def test_namesake_municipalities_are_not_merged(namesakes):
+    ids, pf = namesakes.boards_for_place("Rudice")
+    assert ids == {"rud-bk"}  # the one with more notices
+    assert [c["query"] for c in pf.other_candidates] == ["Rudice, okres Uherské Hradiště"]
+    for form in ("Rudice, okres Uherské Hradiště", "Rudice (okres Uherské Hradiště)",
+                 "rudice, uherske hradiste"):
+        assert namesakes.boards_for_place(form)[0] == {"rud-uh"}
+    assert namesakes.boards_for_place("Jihomoravský kraj")[0] == {"rud-bk", "blansko", "adamov"}
+
+
+def test_radius_centre_is_the_covered_namesake(namesakes, monkeypatch):
+    from uredni_desky import service as service_mod
+
+    monkeypatch.setattr(service_mod, "find_place", lambda store, name: [
+        {"name": "Rudice", "code": 1, "okres": "Uherské Hradiště", "lat": 49.06, "lon": 17.6},
+        {"name": "Rudice", "code": 2, "okres": "Blansko", "lat": 49.33, "lon": 16.73}])
+    _, pf = namesakes.boards_for_place("Rudice", 10)
+    assert pf.centre["okres"] == "Blansko"
+    assert pf.other_candidates[0]["query"] == "Rudice, okres Uherské Hradiště"
+    _, pf = namesakes.boards_for_place("Rudice, okres Uherské Hradiště", 10)
+    assert pf.centre["okres"] == "Uherské Hradiště"
+
+
+def test_list_boards_counts_ok_and_broken(namesakes):
+    with namesakes.store.db:
+        namesakes.store.db.execute("UPDATE boards SET last_status='ok' WHERE id!='blansko'")
+        namesakes.store.db.execute("UPDATE boards SET last_status='http_404' WHERE id='blansko'")
+    _, summary, _ = namesakes.boards_summary("okres Blansko")
+    assert summary == {"boards": 3, "ok": 2, "broken": 1, "by_status": {"ok": 2, "http_404": 1}}
+
+
+def test_max_per_office_caps_and_offset_pages():
+    svc = object.__new__(NoticeService)
+    offices = {1: ("Brno", 0, 0), 2: ("Brno", 0, 0), 3: ("Kanice", 0, 0), 4: ("Brno", 0, 0),
+               5: ("Bílovice", 0, 0)}
+    svc._offices = lambda ids: offices
+    ranked = [(i, 1 / i, None) for i in range(1, 6)]
+    assert [r[0] for r in svc._diversify(ranked, 10, cap=1)] == [1, 3, 5]
+    assert [r[0] for r in svc._diversify(ranked, 10)][2:4] == [3, 4]
+
+
+def test_char_budget_is_shared_across_documents():
+    from uredni_desky.service import share_budget
+
+    assert share_budget([50_000, 300, 8_000], 10_000) == [4_850, 300, 4_850]
+    assert share_budget([100, 200], 10_000) == [100, 200]
+    assert sum(share_budget([9_000] * 4, 10_000)) == 10_000
+
+
+def test_drawing_gets_a_hint_to_look_at_it():
+    from uredni_desky.service import graphic_hint
+
+    noise = "1‘\n/\n-.‚\n(ti\n1 04j4a\nruš\nrušená B28\n+\ngar.\nE13\nfl\nrušená IR 4b\n"
+    assert "graphical" in graphic_hint("text", noise, 1)
+    prose = "Městský úřad Blansko oznamuje návrh stanovení místní úpravy provozu. " * 40
+    assert graphic_hint("text", prose, 1) is None
+    assert graphic_hint("empty", "", None) is not None
+    assert graphic_hint("pending", "", None) is None
+
+
+def test_get_notice_gives_every_document_its_share(service):
+    nid = service.search("uzavírka")[0][0].notice_id
+    with service.store.db:
+        service.store.db.execute(
+            "INSERT INTO documents (notice_id, name, url, status, text, pages)"
+            " VALUES (?, 'b.pdf', 'https://example.cz/files/b.pdf', 'text', ?, 1)",
+            (nid, "Druhý dokument. " * 18))
+        service.store.db.execute(
+            "UPDATE documents SET text=?, pages=2 WHERE notice_id=? AND name!='b.pdf'",
+            ("Objízdná trasa vede přes obec Hrochův Týnec. " * 200, nid))
+    texts = service.notice(nid, 1000).document_texts
+    assert [len(t["text"]) for t in texts] == [1000 - 288, 288]
+    assert [t["truncated"] for t in texts] == [True, False]
+    assert texts[1]["text"].startswith("Druhý dokument")
+
+
+def test_branch_boards_are_placed_where_the_branch_is(tmp_path, monkeypatch):
+    from uredni_desky import places
+
+    store = Store(tmp_path / "d.sqlite")
+    store.upsert_boards([{"id": "szpi-pl", "title": "Úřední deska SZPI - inspektorát Plzeň",
+                          "publisher": "SZPI", "feed_url": "https://x/1"},
+                         {"id": "szpi", "title": "Úřední deska SZPI", "publisher": "SZPI",
+                          "feed_url": "https://x/2"},
+                         {"id": "plzen", "title": "Úřední deska", "publisher": "Plzeň",
+                          "feed_url": "https://x/3"}])
+    with store.db:
+        store.db.execute("UPDATE boards SET obec='Brno', okres='Brno-město',"
+                         " kraj='Jihomoravský kraj' WHERE id LIKE 'szpi%'")
+        store.db.execute("UPDATE boards SET obec='Plzeň', okres='Plzeň-město',"
+                         " kraj='Plzeňský kraj' WHERE id='plzen'")
+    monkeypatch.setattr(places, "find_place", lambda s, name: [
+        {"name": "Plzeň", "code": 1, "okres": "Plzeň-město", "lat": 49.74, "lon": 13.37}])
+    assert places.relocate_branches(store) == 1
+    row = store.db.execute("SELECT obec, kraj FROM boards WHERE id='szpi-pl'").fetchone()
+    assert tuple(row) == ("Plzeň", "Plzeňský kraj")
+    assert store.db.execute("SELECT obec FROM boards WHERE id='szpi'").fetchone()[0] == "Brno"

@@ -2,8 +2,11 @@
 
 PDF text comes from poppler's `pdftotext`. A PDF with almost no text per page is a scan and
 goes through Tesseract OCR (Czech model), up to OCR_MAX_PAGES pages. Word, RTF and ODT use
-macOS `textutil` when it is there; images go straight to Tesseract. Files are kept only for
-the time of extraction: the store holds the text, the original stays at its URL.
+macOS `textutil` when it is there; spreadsheets use xlrd / openpyxl / the ODF XML; images go
+straight to Tesseract. Office files are told apart by their contents (an .xls and a .doc share
+one magic number, an .xlsx and a .docx another), and text that still looks like binary is never
+stored as text. Files are kept only for the time of extraction: the store holds the text, the
+original stays at its URL.
 """
 
 from __future__ import annotations
@@ -14,9 +17,12 @@ import re
 import shutil
 import subprocess
 import tempfile
+import unicodedata
+import zipfile
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -43,6 +49,7 @@ def _tesseract(image: Path) -> list[str]:
 
 
 WORD_TYPES = {".doc", ".docx", ".rtf", ".odt"}
+SHEET_TYPES = {".xls", ".xlsx", ".xlsm", ".ods"}
 IMAGE_TYPES = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
 
 
@@ -125,13 +132,133 @@ def _ocr_pdf(path: Path, pages: int, max_pages: int = OCR_MAX_PAGES) -> str:
     return "\n\n".join(texts)
 
 
+def looks_like_text(text: str) -> bool:
+    """False for binary read as text: control or replacement characters, or hardly any
+    letters and digits (textutil turns an .xls into a line like "–œ‡°±·"). Private-use
+    characters are allowed: symbol fonts (pictograms in timetables) give them in real text."""
+    chars = [c for c in text if not c.isspace()]
+    if not chars:
+        return True
+    bad = sum(1 for c in chars if c == "\ufffd" or unicodedata.category(c) in {"Cc", "Cs"})
+    if bad > 0.02 * len(chars):
+        return False
+    return sum(1 for c in chars if c.isalnum()) >= 0.2 * len(chars)
+
+
+def _decode(raw: bytes) -> str:
+    """Plain text and HTML: UTF-8, else Windows-1250 (older Czech servers)."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1250", errors="replace")
+
+
+_ODF_TYPES = {"application/vnd.oasis.opendocument.text": ".odt",
+              "application/vnd.oasis.opendocument.spreadsheet": ".ods",
+              "application/vnd.oasis.opendocument.presentation": ".odp"}
+
+
+def sniff_suffix(path: Path, suffix: str) -> str:
+    """Refine a suffix guessed from the first bytes by looking inside the container:
+    a ZIP may be .docx, .xlsx, .pptx or ODF, an OLE file .doc or .xls."""
+    try:
+        if suffix in {".docx", ".xlsx", ".xlsm", ".pptx", ".odt", ".ods", ".odp", ".zip"}:
+            if not zipfile.is_zipfile(path):
+                return suffix
+            with zipfile.ZipFile(path) as z:
+                names = z.namelist()
+                if "mimetype" in names:
+                    mime = z.read("mimetype").decode("ascii", "replace").strip()
+                    return _ODF_TYPES.get(mime, ".zip")
+            if any(n.startswith("word/") for n in names):
+                return ".docx"
+            if any(n.startswith("xl/") for n in names):
+                return ".xlsx"
+            if any(n.startswith("ppt/") for n in names):
+                return ".pptx"
+            return ".zip"
+        if suffix in {".doc", ".xls"}:
+            data = path.read_bytes()[:2_000_000]
+            word = "WordDocument".encode("utf-16-le") in data
+            if not word and any(n.encode("utf-16-le") in data for n in ("Workbook", "Book")):
+                return ".xls"
+            if word:
+                return ".doc"
+    except (OSError, zipfile.BadZipFile, KeyError):
+        pass
+    return suffix
+
+
+def _cell(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def _rows_text(sheets: list[tuple[str, list[list]]]) -> str:
+    parts = []
+    for title, rows in sheets:
+        lines = []
+        for row in rows:
+            cells = [_cell(v) for v in row]
+            if any(cells):
+                lines.append(" | ".join(cells).rstrip(" |"))
+        if lines:
+            parts.append(f"{title}\n" + "\n".join(lines))
+    return "\n\n".join(parts)
+
+
+def _sheet_text(path: Path, suffix: str) -> str:
+    if suffix == ".xls":
+        import xlrd
+
+        book = xlrd.open_workbook(str(path), on_demand=True)
+        try:
+            return _rows_text([(sh.name, [sh.row_values(i) for i in range(sh.nrows)])
+                               for sh in book.sheets()])
+        finally:
+            book.release_resources()
+    if suffix in {".xlsx", ".xlsm"}:
+        import openpyxl
+
+        with path.open("rb") as f:  # a file object: openpyxl rejects names without .xlsx
+            book = openpyxl.load_workbook(f, read_only=True, data_only=True)
+            try:
+                return _rows_text([(ws.title, [list(r) for r in ws.iter_rows(values_only=True)])
+                                   for ws in book.worksheets])
+            finally:
+                book.close()
+    # .ods: cell text from content.xml, one row per line
+    with zipfile.ZipFile(path) as z:
+        xml = z.read("content.xml").decode("utf-8", "replace")
+    rows = []
+    for row in re.findall(r"<table:table-row\b.*?</table:table-row>", xml, re.S):
+        cells = [re.sub(r"<[^>]+>", " ", c).strip()
+                 for c in re.findall(r"<text:p\b[^>]*>(.*?)</text:p>", row, re.S)]
+        if any(cells):
+            rows.append(" | ".join(cells))
+    return "\n".join(rows)
+
+
+def _checked(status: str, text: str, pages: int | None = None) -> Extracted:
+    if text and not looks_like_text(text):
+        return Extracted("skipped", pages=pages, error="extracted text looks like binary data")
+    return Extracted(status if text else "empty", text or None, pages)
+
+
 def extract(path: Path, suffix: str, ocr: bool = True,
             ocr_max_pages: int = OCR_MAX_PAGES) -> Extracted:
+    suffix = sniff_suffix(path, suffix)
     try:
         if suffix == ".pdf":
             pages = _pdf_pages(path)
             text = _clean(_run(["pdftotext", "-enc", "UTF-8", str(path), "-"]))
-            if pages and len(text) >= SCAN_CHARS_PER_PAGE * pages:
+            # fonts without a Unicode map give garbage: read such a PDF like a scan, but keep
+            # its text unless OCR does better
+            garbled = bool(text) and not looks_like_text(text)
+            if pages and not garbled and len(text) >= SCAN_CHARS_PER_PAGE * pages:
                 return Extracted("text", text, pages)
             if pages and (not ocr or not shutil.which("tesseract")):
                 # a scan: keep what text there is, OCR in a later pass (also when Tesseract is
@@ -139,25 +266,29 @@ def extract(path: Path, suffix: str, ocr: bool = True,
                 return Extracted("scan", text or None, pages)
             if pages:
                 ocr_text = _clean(_ocr_pdf(path, pages, ocr_max_pages))
-                if len(ocr_text) > len(text):
+                if garbled and ocr_text and looks_like_text(ocr_text) or (
+                        len(ocr_text) > len(text)):
                     return Extracted("ocr", ocr_text, pages)
             return Extracted("text" if text else "empty", text or None, pages)
+        if suffix in SHEET_TYPES:
+            return _checked("text", _clean(_sheet_text(path, suffix)))
         if suffix in WORD_TYPES and shutil.which("textutil"):
-            text = _clean(_run(["textutil", "-convert", "txt", "-stdout", str(path)]))
-            return Extracted("text" if text else "empty", text or None)
+            return _checked("text", _clean(_run(["textutil", "-convert", "txt", "-stdout",
+                                                 str(path)])))
         if suffix in IMAGE_TYPES and (not ocr or not shutil.which("tesseract")):
             return Extracted("scan", pages=1)
         if suffix in IMAGE_TYPES and shutil.which("tesseract"):
             text = _clean(_run(_tesseract(path)))
             return Extracted("ocr" if text else "empty", text or None, 1)
         if suffix in {".txt", ".html", ".htm"}:
-            raw = path.read_text(errors="replace")
-            text = _clean(re.sub(r"<[^>]+>", " ", raw))
-            return Extracted("text" if text else "empty", text or None)
+            raw = _decode(path.read_bytes())
+            return _checked("text", _clean(re.sub(r"<[^>]+>", " ", raw)))
         return Extracted("skipped", error=f"unsupported type {suffix or '?'}")
     except subprocess.TimeoutExpired:
         return Extracted("failed", error="extraction timed out")
     except (subprocess.SubprocessError, OSError) as e:
+        return Extracted("failed", error=f"{type(e).__name__}: {e}"[:300])
+    except Exception as e:  # a broken spreadsheet (xlrd/openpyxl raise their own errors)
         return Extracted("failed", error=f"{type(e).__name__}: {e}"[:300])
 
 
@@ -168,7 +299,10 @@ _CT = {"application/pdf": ".pdf", "image/jpeg": ".jpg", "image/png": ".png",
        "image/tiff": ".tif", "application/msword": ".doc", "application/rtf": ".rtf",
        "text/plain": ".txt", "text/html": ".html",
        "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
-       "application/vnd.oasis.opendocument.text": ".odt"}
+       "application/vnd.oasis.opendocument.text": ".odt",
+       "application/vnd.ms-excel": ".xls",
+       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+       "application/vnd.oasis.opendocument.spreadsheet": ".ods"}
 
 
 def guess_suffix(head: bytes, content_type: str | None, name: str | None, url: str) -> str:
@@ -186,6 +320,38 @@ def guess_suffix(head: bytes, content_type: str | None, name: str | None, url: s
         if ext:
             return ext
     return ""
+
+
+def http_error(r: httpx.Response, url: str) -> str:
+    """'HTTP 404', plus where a redirect led, so a dead link after http->https is clear."""
+    final = str(r.url)
+    return f"HTTP {r.status_code}" + (f" after redirect to {final}" if final != url else "")
+
+
+# Errors worth another try: the server was busy or the connection broke, not a missing file.
+TRANSIENT_HTTP = {408, 425, 429, 500, 502, 503, 504, 521, 522, 523, 524}
+TRANSIENT_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
+RETRY_DELAYS = (2.0, 10.0)  # within one run
+RETRY_DAYS = 7  # a document failing transiently stays pending this long, then counts as failed
+TRANSIENT_PREFIX = "transient since "
+
+
+def carry_transient(previous_error: str | None, error: str, today: date | None = None
+                    ) -> tuple[str, str]:
+    """(status, error) for a transient failure: pending again (the next night retries it) until
+    the first such failure is RETRY_DAYS old, then failed for good."""
+    today = today or date.today()
+    since = today
+    m = re.match(rf"{TRANSIENT_PREFIX}(\d{{4}}-\d{{2}}-\d{{2}}): ", previous_error or "")
+    if m:
+        since = date.fromisoformat(m.group(1))
+    if today - since >= timedelta(days=RETRY_DAYS):
+        return "failed", error
+    return "pending", f"{TRANSIENT_PREFIX}{since.isoformat()}: {error}"[:300]
+
+
+class _Transient(Exception):
+    pass
 
 
 READ_NOW_TIMEOUT = httpx.Timeout(15, connect=8)
@@ -212,7 +378,7 @@ def read_now(url: str, name: str | None, ocr_max_pages: int = 3) -> Extracted:
                               verify=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)) as http, \
                     http.stream("GET", url) as r:
                 if r.status_code >= 400:
-                    return Extracted("failed", error=f"HTTP {r.status_code}")
+                    return Extracted("failed", error=http_error(r, url))
                 size = 0
                 with path.open("wb") as f:
                     for chunk in r.iter_bytes():
@@ -245,6 +411,13 @@ async def process_documents(
     (ocr_pass=True): fetch the marked scans again and read them with Tesseract."""
     docs = store.pending_documents(limit, include_personal,
                                    status="scan" if ocr_pass else "pending")
+    previous: dict[int, str] = {}
+    ids = [d["id"] for d in docs]
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        previous.update(store.db.execute(
+            f"SELECT id, error FROM documents WHERE error IS NOT NULL AND id IN"
+            f" ({','.join('?' * len(chunk))})", chunk).fetchall())
     ocr = ocr or ocr_pass
     totals: dict[str, int] = defaultdict(int)
     hosts: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(per_host))
@@ -252,25 +425,43 @@ async def process_documents(
     cpu = asyncio.Semaphore(workers or max(2, (os.cpu_count() or 4) - 1))
     async with client(concurrency * 2) as http:
 
+        async def fetch(url: str, path: Path) -> tuple[int, str | None]:
+            async with http.stream("GET", url) as r:
+                if r.status_code >= 400:
+                    error = http_error(r, url)
+                    raise (_Transient if r.status_code in TRANSIENT_HTTP else _Fail)(error)
+                size = 0
+                with path.open("wb") as f:
+                    async for chunk in r.aiter_bytes():
+                        size += len(chunk)
+                        if size > MAX_BYTES:
+                            raise _Skip(f"larger than {MAX_BYTES // 1_000_000} MB")
+                        f.write(chunk)
+                return size, r.headers.get("content-type")
+
         async def one(doc) -> None:
             host = urlsplit(doc["url"]).netloc
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "doc"
                 try:
-                    async with hosts[host], overall, http.stream("GET", doc["url"]) as r:
-                        if r.status_code >= 400:
-                            raise _Fail(f"HTTP {r.status_code}")
-                        size = 0
-                        with path.open("wb") as f:
-                            async for chunk in r.aiter_bytes():
-                                size += len(chunk)
-                                if size > MAX_BYTES:
-                                    raise _Skip(f"larger than {MAX_BYTES // 1_000_000} MB")
-                                f.write(chunk)
-                        content_type = r.headers.get("content-type")
+                    for delay in (*RETRY_DELAYS, None):
+                        try:
+                            async with hosts[host], overall:
+                                size, content_type = await fetch(doc["url"], path)
+                            break
+                        except (_Transient, *TRANSIENT_ERRORS):
+                            if delay is None:
+                                raise
+                            await asyncio.sleep(delay)
                 except _Skip as e:
                     return _save(doc["id"], "skipped", error=str(e))
-                except (_Fail, httpx.HTTPError, httpx.InvalidURL, OSError) as e:
+                except (_Transient, *TRANSIENT_ERRORS) as e:
+                    error = str(e) if isinstance(e, _Transient) else f"{type(e).__name__}: {e}"
+                    status, error = carry_transient(previous.get(doc["id"]), error)
+                    return _save(doc["id"], status, error=error)
+                except _Fail as e:
+                    return _save(doc["id"], "failed", error=str(e)[:300])
+                except (httpx.HTTPError, httpx.InvalidURL, OSError) as e:
                     return _save(doc["id"], "failed", error=f"{type(e).__name__}: {e}"[:300])
                 with path.open("rb") as f:
                     head = f.read(8)

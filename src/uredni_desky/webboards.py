@@ -37,9 +37,16 @@ MAX_PAGES = 20
 _CZ_DATE = re.compile(r"(?<![\d.])(\d{1,2})\.\s*(\d{1,2})\.\s*(\d{4}|(?:1[5-9]|[23]\d)(?![\d.]))")  # "14.12.26" too
 _FILE = re.compile(
     r"\.(pdf|docx?|odt|rtf|xlsx?|ods|zip|jpe?g|png|tiff?)(?:$|[?#&])"
-    r"|e_download\.php|download\.php|File\.ashx\?|[?&]soubor=\d|soubor(_\d+)?\.php\?|[?&]task=download|/file/\d|/file\?id=|files?\.php\?|/download/|getfile|/priloh",
+    r"|e_download\.php|download\.php|File\.ashx\?|[?&]soubor=\d|soubor(_\d+)?\.php\?|[?&]task=download|/file/\d|/file\?id=|(?<![a-z])files?\.php\?|/download/|getfile|/priloh",
     re.I)
 _URL = re.compile(r"https?://[^\s<>\"']+")
+# a profile on a social network is never a notice's attachment ("profile.php?id=" on facebook)
+_SOCIAL = re.compile(r"(^|\.)(facebook|fb|instagram|twitter|x|youtube|youtu|linkedin|tiktok)"
+                     r"\.(com|be|me)$", re.I)
+
+
+def is_social(url: str) -> bool:
+    return bool(_SOCIAL.search(urlsplit(url).netloc.split(":")[0]))
 _HTML_ENTITY = re.compile(rb"&([A-Za-z][A-Za-z0-9]*);")
 _XML_ENTITIES = {b"amp", b"lt", b"gt", b"quot", b"apos"}
 
@@ -272,7 +279,7 @@ def parse_rss(content: bytes, base: str) -> Board:
 
 _CHROME = ("footer, header, nav, aside, [class*=footer], [id*=footer], [class*=cookie],"
            " [class*=menu], [id*=menu], [class*=breadcrumb], [class*=sidebar], [id*=sidebar],"
-           " [class*=widget]")
+           " [class*=widget], [class*=moduletable]")
 
 
 def file_links(html: str, base: str, skip_chrome: bool = False) -> dict[str, str | None]:
@@ -290,6 +297,8 @@ def file_links(html: str, base: str, skip_chrome: bool = False) -> dict[str, str
         if not href or href.startswith(("mailto:", "javascript:", "#")):
             continue
         url = urljoin(base, href)
+        if is_social(url):
+            continue
         # Galileo titles every attachment link "Soubor ke stáhnutí: name, Typ: ..."
         if _FILE.search(url) or (a.attributes.get("title") or "").startswith("Soubor ke st"):
             out.setdefault(url, _clean_text(a) or None)
@@ -321,11 +330,32 @@ _GENERIC_WORDS = re.compile(
     r"^(st[aá]hnout( soubor)?|download|pdf|docx?|v[ií]ce( informac[ií])?|[cč][ií]st d[aá]l|cel[yý] [cč]l[aá]nek|detail|zobrazit|otev[rř][ií]t"
     r"|p[rř][ií]loh[ay]?|dokument|soubor|zde|odkaz|n[aá]hled|\d{4}|\W*"
     r"|(soubor ke sta[žz]en[ií]\W*)?(pdf|docx?|odt|rtf|xlsx?|ods|zip)\W*[\d.,]+\s*[kmg]?i?b)$", re.I)  # "PDF [3,26 MB]"
+# what a link says instead of a title: "Zobrazit kalendář >>", "Zobrazit více", "Číst dál »"
+_LINK_LABEL = re.compile(
+    r"^(zobraz\w*|v[ií]ce|[cč][ií]st\w*|cel[yý]|detail\w*|st[aá]hn\w*|ke sta[zž]en[ií]|zde"
+    r"|klikn\w*|pokra[cč]\w*|otev[rř]\w*|prohl[eé]dn\w*|n[aá]hled|pdf|docx?|xlsx?|zip|odt|rtf|download)\b[^.:]{0,30}$"
+    r"|(>>|»|→|›)\s*$", re.I)
+
+
+# a field's name and value as a link ("Datum zveřejnění: 19.12.2025"): no title either
+_FIELD_LABEL = re.compile(r"^(datum|vyv[eě][sš]eno|sejmuto|zve[rř]ejn[eě]no|platnost)\b"
+                          r"[^.]{0,25}(:|$)", re.I)
+
+
+def is_label(text: str) -> bool:
+    text = text.strip("[]() ")
+    return bool(_GENERIC_WORDS.match(text) or _LINK_LABEL.search(text)
+                or _FIELD_LABEL.search(text))
+
+
+# a date the row says the notice was put up on ("Vyvěšeno: 7.12.2026", "vyvěšení dne")
+_POSTED_LABEL = re.compile(r"vyv[eě][sš]\w*|zve[rř]ejn[eě]n\w*|publikov[aá]n\w*", re.I)
 # a link to a file whose address does not say so: "Stáhnout soubor: PDF [3 MB] - name"
 _FILE_TITLE = re.compile(r"^(st[aá]hnout soubor|soubor ke st)", re.I)
 _JUNK = re.compile(r"ochran\w* osobn|gdpr|prohl[aá][sš]en[ií] o p[rř][ií]stupnosti|"
                    r"ochrana-osobnich|prohlaseni-o-ochrane|skip to|p[rř]ej[ií]t na|archi[vů]|registrace|hled[aá]n[ií]|rss|"
-                   r"p[rř]ihl[aá]sit|cookies|tisk|mapa str[aá]nek|^dal[sš][ií]|^p[rř]edchoz", re.I)
+                   r"p[rř]ihl[aá]sit|cookies|tisk|mapa str[aá]nek|^dal[sš][ií]|^p[rř]edchoz|"
+                   r"po[cč]as[ií]|p[rř]edpov[eě][dď]", re.I)
 _UNTIL = re.compile(r"(sejm\w*|\bdo)\W*$", re.I)  # "sejmuto:", "vyvěšeno do"
 _ROW_TAGS = ("li", "tr", "article", "dd", "p", "h2", "h3", "h4")
 _PAGING = re.compile(r"[?&](page|strana|start|offset|p)=\d+|/strana-\d+|/page/\d+", re.I)
@@ -355,6 +385,8 @@ def _row(node, owns, base_url=""):
     that does and holds no other notice's link. In a layout of plain <div>s, the largest
     block around the link that holds no other notice's link."""
     first, hops, cur, group = None, 0, node.parent, set()
+    # a date in the link's own text ("Pozvánka … dne 21.12.2026") does not date its row
+    own_dates = len(_CZ_DATE.findall(node.text()))
     while cur is not None and hops < 8 and cur.tag not in ("body", "main"):
         candidate = cur.tag in _ROW_TAGS or _ITEM_CLASS.search(cur.attributes.get("class") or "")
         if candidate or first is not None:
@@ -368,7 +400,7 @@ def _row(node, owns, base_url=""):
                 # the other files of the list it sits in belong to the same notice
                 group = {urljoin(base_url, unescape(x.attributes.get("href") or "")).split("#")[0]
                          for x in (cur.parent.css("a[href]") if cur.tag == "li" and cur.parent else [])}
-            if n:
+            if n > own_dates or (n and cur.tag in ("li", "tr")):  # a list's row is its row
                 return cur
         cur, hops = cur.parent, hops + 1
     if first is not None:
@@ -406,11 +438,49 @@ def _datatable_rows(html: str) -> str:
 
             def show(key, it=it):
                 v = it.get(key)
-                return (v.get("display") if isinstance(v, dict) else v) or ""
+                v = (v.get("display") if isinstance(v, dict) else v) or ""
+                # JSON.parse('…') in a script: the HTML's quotes stay escaped once more
+                return str(v).replace('\\"', '"')
 
             rows.append(f"<tr><td>{show('title')}</td><td>{show('published')}</td>"
                         f"<td>sejmuto {show('taken_off')}</td><td>{show('files')}</td></tr>")
     return f"<table>{''.join(rows)}</table>" if rows else ""
+
+
+def _merge_into_pages(out: dict[str, Notice], rows: dict, files: set[str], base: str) -> None:
+    """A file listed as a notice of its own whose block also holds exactly one notice page
+    (an accordion: the notice's heading links its page, the body its PDF) is that notice's
+    attachment, not a second notice."""
+    pages = {k for k in out if k not in files}
+    rows = dict(rows)
+    if not pages:
+        return
+    for key in [k for k in out if k in files]:
+        node, hops = rows.get(key), 0
+        # a list or table holds notices side by side: never climb into it
+        while node is not None and hops < 6 and node.tag not in (
+                "body", "main", "html", "ul", "ol", "dl", "table", "tbody"):
+            urls = {urljoin(base, unescape(a.attributes.get("href") or "")).split("#")[0]
+                    for a in node.css("a[href]")}
+            own_files = {d.url for d in out[key].documents} | {key}
+            # the block may hold a few more of the notice's files, never a list of notices
+            others = (urls & set(out)) - pages - own_files
+            if len(others) > 3 or len(_CZ_DATE.findall(node.text())) > 4:
+                break
+            inside = urls & pages
+            if len(inside) > 1:
+                break
+            if inside:
+                page = inside.pop()
+                prev, item = out[page], out.pop(key)
+                dates = [d for d in (prev.posted, item.posted) if d]
+                out[page] = dataclasses.replace(
+                    prev, posted=min(dates) if dates else None,
+                    relevant_until=prev.relevant_until or item.relevant_until,
+                    documents=prev.documents + tuple(d for d in item.documents
+                                                     if d not in prev.documents))
+                break
+            node, hops = node.parent, hops + 1
 
 
 def parse_generic(html: str, base: str) -> Board:
@@ -450,6 +520,8 @@ def _parse_generic(html: str, base: str, chrome: str) -> Board:
         if not href or href.startswith(("mailto:", "javascript:", "#", "tel:")):
             continue
         url = urljoin(base, href).split("#")[0]
+        if is_social(url):
+            continue
         parts = urlsplit(url)
         path = parts.path.rstrip("/")
         if _FILE.search(url) or _FILE_TITLE.match(a.attributes.get("title") or ""):
@@ -482,13 +554,14 @@ def _parse_generic(html: str, base: str, chrome: str) -> Board:
         return check
 
     notices: dict[int, dict] = {}  # by row
+    rows: dict[str, object] = {}  # notice key -> its row
     for a, url, kind in links:
         row = _row(a, owns(url), base)
         entry = notices.setdefault(row.mem_id, {"row": row, "detail": None, "loose": None,
                                                 "detail_len": 0, "loose_len": 0, "files": {}, "texts": [], "loose_texts": []})
         text = _clean_text(a)
         if kind == "file":
-            named = text if text and not _GENERIC_WORDS.match(text.strip("[]() ")) else None
+            named = text if text and not is_label(text) else None
             hint = re.sub(r"^st[aá]hnout soubor:\s*(.*?\]\s*-\s*)?", "",
                           a.attributes.get("title") or "", flags=re.I).strip()
             entry["files"].setdefault(url, named or hint or text or None)
@@ -496,7 +569,7 @@ def _parse_generic(html: str, base: str, chrome: str) -> Board:
             # of a row's links to pages, the notice's is the one with the longest text (not
             # the file number's)
             entry[kind], entry[kind + "_len"], entry[kind + "_text"] = url, len(text), text
-        if text and not _GENERIC_WORDS.match(text.strip("[]() ")):
+        if text and not is_label(text):
             entry["loose_texts" if kind == "loose" else "texts"].append(text)
     out: dict[str, Notice] = {}
     for entry in notices.values():
@@ -505,30 +578,53 @@ def _parse_generic(html: str, base: str, chrome: str) -> Board:
         row_text = _clean_text(entry["row"])
         texts = entry["texts"] or entry["loose_texts"]
         chosen = entry.get("detail_text") or entry.get("loose_text")
-        if chosen and not _GENERIC_WORDS.match(chosen):
+        if chosen and not is_label(chosen):
             texts = [chosen]
         if not texts and (h := entry["row"].css_first("h2, h3, h4, h5")):  # a block's heading
             texts = [t for t in [_clean_text(h)] if t]
         if not texts and entry["row"].tag == "tr":  # a table: the first cell of text
             texts = [t for td in entry["row"].css("td")
                      if (t := _clean_text(td)) and not _CZ_DATE.fullmatch(t)][:1]
-        title = texts[0] if texts else _CZ_DATE.sub("", row_text).strip(" -–|:")
+        if texts:
+            title = texts[0]
+        else:  # the row's own text, without its "Zobrazit více" links
+            title = row_text
+            for a in entry["row"].css("a[href]"):
+                if (t := _clean_text(a)) and is_label(t):
+                    title = title.replace(t, " ")
+            title = re.sub(r"\s+", " ", _CZ_DATE.sub("", title)).strip(" -–|:")
+        title_raw = title
         title = re.sub(r"^(n[aá]zev( dokumentu)?|p[rř]edm[eě]t)\s*:\s*", "", title, flags=re.I)
-        title = re.sub(r"\s*\((?:pdf|docx?)[^)]*\)\s*$", "", title, flags=re.I)
+        title = re.sub(r"\s+(zobrazit|[cč][ií]st d[aá]l|v[ií]ce)\b[^.]{0,20}$", "", title,
+                       flags=re.I)  # "… Zobrazit detail"
+        title = re.sub(r"\s*[(\[]\s*(?:pdf|docx?|xlsx?|odt|rtf|zip)\b[^)\]]*[)\]]?\s*$", "", title,
+                       flags=re.I)  # "(PDF 56 kB)", "[ PDF , 724 kB ]"
         title = re.sub(r"\.(pdf|docx?|odt|rtf)$", "", title, flags=re.I).strip()
-        if len(title) < 4 or _GENERIC_WORDS.match(title) or _JUNK.search(title[:40]):
+        if len(title) < 4 or is_label(title) or _JUNK.search(title[:40]):
             continue
-        dates = list(_CZ_DATE.finditer(row_text))
-        posted = until = None
+        # a date in the title is what the notice is about (a meeting on 21.12.), not when it
+        # was put up: read the row's dates without it, unless it holds no other
+        date_text = row_text
+        for t in {title_raw, *entry["texts"], *entry["loose_texts"]}:
+            if t and _CZ_DATE.search(t):
+                date_text = date_text.replace(t, " ")
+        in_title = [czech_date(m[0]) for m in _CZ_DATE.finditer(title_raw)]
+        if not _CZ_DATE.search(date_text):
+            date_text = row_text
+        dates = list(_CZ_DATE.finditer(date_text))
+        posted = until = labelled = None
         for i, m in enumerate(dates):
             d = czech_date(m[0])
-            before = row_text[max(0, m.start() - 25):m.start()].lower()
+            before = date_text[max(0, m.start() - 25):m.start()].lower()
             in_range = i > 0 and re.fullmatch(r"\s*[-–—]\s*",
-                                              row_text[dates[i - 1].end():m.start()])
+                                              date_text[dates[i - 1].end():m.start()])
             if (_UNTIL.search(before) or in_range) and until is None:
                 until = d
+            elif labelled is None and _POSTED_LABEL.search(before[-15:]):
+                labelled = d
             elif posted is None:
                 posted = d
+        posted = labelled or posted or (in_title[0] if in_title else None)
         if entry["row"].tag == "tr":  # cells holding only a date: posted, then take-down
             cells = [czech_date(t) for td in entry["row"].css("td")
                      if _CZ_DATE.fullmatch(t := _clean_text(td))]
@@ -539,8 +635,10 @@ def _parse_generic(html: str, base: str, chrome: str) -> Board:
                 or len(dates) > 4):
             continue  # an undated link to another page: navigation, not a notice
         # "Návrh rozpočtu 27.11.2026 – 31.12.2026": the dates are not part of the title
-        title = re.sub(r"\s*\d{1,2}\.\s*\d{1,2}\.\s*\d{4}(\s*[-–—]\s*\d{1,2}\.\s*\d{1,2}\."
-                       r"\s*\d{4})?\s*$", "", title).strip(" -–|:") or title
+        # ("Pozvánka na zasedání dne 21.12.2026" keeps the meeting's date)
+        if (m := re.search(r"\s*(\d{1,2}\.\s*\d{1,2}\.\s*\d{4})(\s*[-–—]\s*\d{1,2}\.\s*\d{1,2}\."
+                           r"\s*\d{4})?\s*$", title)) and (m[2] or czech_date(m[1]) in (posted, until)):
+            title = title[:m.start()].strip(" -–|:") or title
         key = entry["detail"] or (entry["loose"] if not entry["files"] or entry["texts"] == []
                                   and entry["loose"] else None) or next(iter(entry["files"]))
         docs = tuple(Document(url=u, name=n) for u, n in entry["files"].items())
@@ -553,6 +651,8 @@ def _parse_generic(html: str, base: str, chrome: str) -> Board:
             continue
         out[key] = Notice(key=key, iri=None, url=key, title=title[:500], posted=posted,
                           relevant_until=until, ref_number=None, documents=docs)
+        rows[key] = entry["row"]
+    _merge_into_pages(out, rows, files, base)
     if not out:
         if _EMPTY_BOARD.search(_fold_cz(tree.body.text() if tree.body else "")):
             return Board(page_url=base, operator_ico=None, notices=[])

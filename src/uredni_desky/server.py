@@ -54,7 +54,10 @@ class SearchResult(BaseModel):
 
 Place = Annotated[str | None, Field(
     description="Municipality, district or region, e.g. 'Chrudim', 'okres Blansko', "
-                "'Jihomoravský kraj'. Matches the offices located there.")]
+                "'Jihomoravský kraj'. Matches the offices located there. A bare name is the "
+                "municipality ('Blansko' is the town, 'okres Blansko' the district). Where "
+                "several municipalities share the name, one is chosen and the others are in "
+                "place_filter.other_candidates: name one as 'Rudice, okres Uherské Hradiště'.")]
 Radius = Annotated[float | None, Field(
     ge=1, le=100, description="With place: offices within this many km of the municipality "
                                "instead of those located in it.")]
@@ -72,15 +75,21 @@ def search_notices(
         description="Also notices already taken down (history kept since December 2026); "
                     "those match on title, office and the start of their document.")] = False,
     limit: Annotated[int, Field(ge=1, le=30)] = 10,
+    max_per_office: Annotated[int | None, Field(
+        ge=1, le=10, description="At most this many notices from one office. Use 1 for a "
+                                 "question over many offices (e.g. 'which municipalities in "
+                                 "the district…'), so each office appears once.")] = None,
+    offset: Annotated[int, Field(ge=0, le=300, description="Skip this many results: the "
+                                                            "next page.")] = 0,
 ) -> SearchResult:
     """Find notices on Czech official notice boards by meaning and by exact words.
 
     Current notices by default. The snippet shows the passage that matched, which may come
-    from an attached document.
+    from an attached document. For more results, call again with offset.
     """
     hits, pf = service().search(query, place=place, radius_km=radius_km,
                                 posted_after=posted_after, include_removed=include_removed,
-                                limit=limit)
+                                limit=limit, max_per_office=max_per_office, offset=offset)
     return SearchResult(place_filter=pf, notices=hits)
 
 
@@ -90,7 +99,12 @@ def get_notice(
                                                 "latest_notices")],
     max_chars: Annotated[int, Field(ge=1000, le=100_000)] = 20_000,
 ) -> NoticeDetail:
-    """A notice with the extracted text of its documents (trimmed to max_chars in total)."""
+    """A notice with the extracted text of its documents.
+
+    max_chars is shared fairly: every document gets its part, and what a short one leaves
+    goes to the longer ones (truncated says which were cut). A document with a hint is
+    mostly a picture (drawing, map, plan): its text is not its content, open its url.
+    """
     detail = service().notice(notice_id, max_chars)
     if detail is None:
         raise ToolError(f"No notice {notice_id}.")
@@ -109,10 +123,17 @@ def latest_notices(
     return SearchResult(place_filter=pf, notices=hits)
 
 
+class BoardsResult(BaseModel):
+    place_filter: PlaceFilter | None = None
+    summary: dict = Field(description="boards, ok, broken and a count by feed status")
+    boards: list[BoardInfo]
+
+
 @mcp.tool(title="List notice boards", annotations=READ_ONLY)
-def list_boards(place: Place = None, radius_km: Radius = None) -> list[BoardInfo]:
+def list_boards(place: Place = None, radius_km: Radius = None) -> BoardsResult:
     """Which offices' boards are covered (and whether their feed works) in a place."""
-    return service().boards(place, radius_km)
+    boards, summary, pf = service().boards_summary(place, radius_km)
+    return BoardsResult(place_filter=pf, summary=summary, boards=boards)
 
 
 class FeedbackReceipt(BaseModel):

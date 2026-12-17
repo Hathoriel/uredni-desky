@@ -30,6 +30,7 @@ from .webboards import (
     content_links,
     detail_documents,
     iframe_links,
+    is_label,
     looks_like_board,
     looks_official,
     parse_web,
@@ -180,6 +181,75 @@ async def fetch_web_board(http: httpx.AsyncClient, fmt: str, url: str, known: se
     return "ok", Board(page_url=None, operator_ico=None, notices=list(notices.values())), None
 
 
+def settle_web_notices(store: Store, board, notices: list, today: date | None = None) -> list:
+    """What a web board says, made safe to store.
+
+    A posted date after today is an event's date (a meeting, a rental calendar), not when the
+    notice went up: it is dropped. A notice without a usable date keeps the one stored before;
+    a notice that appears on a board read before gets the day it was first seen, while the
+    notices of a board's first read stay undated (that day says nothing about them). A notice
+    whose address is an attachment of another notice on the board is that attachment."""
+    today = today or date.today()
+    stored = {r["key"]: r for r in store.db.execute(
+        "SELECT key, posted, first_seen FROM notices WHERE board_id=?", (board["id"],))}
+    current = {n.key for n in notices}
+    # attachment address -> the notice it belongs to (this read's, then the stored ones')
+    attached = {r[0]: r[1] for r in store.db.execute(
+        "SELECT d.url, n.key FROM documents d JOIN notices n ON n.id=d.notice_id"
+        " WHERE n.board_id=?", (board["id"],)) if r[1] in current}
+    # (a file listed as a notice has itself as its document: another notice's claim wins)
+    attached.update({d.url: n.key for n in notices for d in n.documents if d.url != n.url})
+    new = [n for n in notices if n.key not in stored]
+    # a fixed parser can make a whole board look new: then first-seen dates mean nothing
+    trickle = board["last_ok_at"] is not None and len(new) <= max(20, len(stored) // 5)
+    out = []
+    for n in notices:
+        if attached.get(n.url, n.key) != n.key:
+            continue  # the PDF of a notice listed again on its own
+        posted = n.posted if n.posted and n.posted <= today else None
+        if posted is None:
+            row = stored.get(n.key)
+            before = date.fromisoformat(row["posted"][:10]) if row and row["posted"] else None
+            if before and before <= today:
+                posted = before
+            elif row is None and trickle:
+                posted = today
+        if posted != n.posted:
+            n = dataclasses.replace(n, posted=posted)
+        out.append(n)
+    return out
+
+
+def drop_misread(store: Store, board_id: str, seen_at: str) -> int:
+    """Notices a fixed parser no longer lists are not taken-down notices: delete the ones
+    that were another notice's attachment, a link's label ("Zobrazit kalendář >>") or a
+    broken address, instead of keeping them as history. Text already read from an
+    attachment moves to the notice that now holds it."""
+    db = store.db
+    gone = db.execute("SELECT id, url, title FROM notices WHERE board_id=? AND removed_at=?",
+                      (board_id, seen_at)).fetchall()
+    if not gone:
+        return 0
+    held = {r[0]: r[1] for r in db.execute(
+        "SELECT d.url, d.id FROM documents d JOIN notices n ON n.id=d.notice_id"
+        " WHERE n.board_id=? AND n.removed_at IS NULL", (board_id,))}
+    misread = [r for r in gone if r["url"] in held or is_label(r["title"])
+               or '\\"' in (r["url"] or "")]
+    with db:
+        for r in misread:
+            for d in db.execute("SELECT * FROM documents WHERE notice_id=? AND status!='pending'",
+                                (r["id"],)).fetchall():
+                if d["url"] in held:
+                    db.execute(
+                        "UPDATE documents SET status=?, content_type=?, bytes=?, pages=?, text=?,"
+                        " fetched_at=?, error=?, text_z=? WHERE id=? AND status='pending'",
+                        (d["status"], d["content_type"], d["bytes"], d["pages"], d["text"],
+                         d["fetched_at"], d["error"], d["text_z"], held[d["url"]]))
+            db.execute("DELETE FROM documents WHERE notice_id=?", (r["id"],))
+            db.execute("DELETE FROM notices WHERE id=?", (r["id"],))
+    return len(misread)
+
+
 async def harvest(
     store: Store,
     *,
@@ -226,7 +296,13 @@ async def harvest(
             if status == "unchanged":
                 store.record_unchanged(board["id"])
             elif parsed is not None:
+                if board["format"] != "ofn":
+                    parsed = dataclasses.replace(
+                        parsed, notices=settle_web_notices(store, board, parsed.notices))
                 counts = store.sync_board(board["id"], parsed, seen_at)
+                if board["format"] != "ofn":
+                    counts["misread"] = drop_misread(store, board["id"], seen_at)
+                    counts["removed"] -= counts["misread"]
                 store.record_validators(board["id"], *validators)
                 for k, v in counts.items():
                     total[k] += v

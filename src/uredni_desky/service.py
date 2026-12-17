@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from .embeddings import CachedEmbedder, SentenceTransformerEmbedder
 from .index import Index, Passage, document_text
 from .lexical import strip_diacritics
-from .places import distance_km, find_place
+from .places import distance_km, find_place, split_place
 from .store import EXCLUDE_SQL, Store
 
 SNIPPET_CHARS = 400
@@ -58,11 +58,13 @@ class BoardInfo(BaseModel):
 
 
 class PlaceFilter(BaseModel):
-    name: str
+    name: str = Field(description="The place as understood, e.g. 'Rudice, okres Blansko'")
     matched_boards: int
     centre: dict | None = None
     radius_km: float | None = None
-    other_candidates: list[dict] = []
+    other_candidates: list[dict] = Field(
+        [], description="Other places of that name (or the district of that name): pass a "
+                        "candidate's query as place to search there instead")
 
 
 RECENCY_FLOOR = 0.6
@@ -76,6 +78,40 @@ _READ_CACHE: dict = {}  # document id -> Extracted, for a snapshot that cannot b
 
 def _norm(text: str | None) -> str:
     return strip_diacritics((text or "").casefold())
+
+
+def share_budget(lengths: list[int], budget: int) -> list[int]:
+    """Split `budget` characters across documents: each gets an equal share, and what a
+    short document does not use goes to the longer ones (so the first long PDF cannot eat
+    the whole budget and leave the others empty)."""
+    shares = [0] * len(lengths)
+    left = sorted(range(len(lengths)), key=lambda i: lengths[i])
+    while left:
+        fair = budget // len(left)
+        i = left.pop(0)
+        shares[i] = min(lengths[i], fair)
+        budget -= shares[i]
+    return shares
+
+
+_WORD = re.compile(r"[^\W\d_]{3,}")
+
+
+def graphic_hint(status: str | None, text: str, pages: int | None) -> str | None:
+    """A document whose content is mostly a picture (a drawing, map, plan, photo): little
+    or no readable text for its pages. The agent should look at the file itself."""
+    if status == "empty":
+        return ("No text could be read: the document is probably an image (a drawing, map, "
+                "plan or photo). Open the url to see it.")
+    if status not in ("text", "ocr") or not pages:
+        return None
+    words = _WORD.findall(text)
+    readable = sum(len(w) for w in words)
+    if readable < 120 * pages:  # a typed page holds 1 500+ letters; a drawing a few labels
+        return (f"Little readable text for its {pages} page(s): the content is probably "
+                "graphical (a drawing, map or plan, e.g. the traffic signs of a road change). "
+                "Open the url to see it; the text here is OCR noise or labels only.")
+    return None
 
 
 class NoticeService:
@@ -112,26 +148,86 @@ class NoticeService:
 
     def boards_for_place(self, place: str, radius_km: float | None = None
                          ) -> tuple[set[str], PlaceFilter]:
+        """Boards of the offices in `place`.
+
+        A bare name is a municipality first ("Blansko" is the town, "okres Blansko" the
+        district). Several municipalities share a name (three Adamovs): the one whose boards
+        carry the most notices is taken, the others are listed in other_candidates as
+        "Adamov, okres Kutná Hora", a form this accepts too.
+        """
         rows = self.store.db.execute(
-            "SELECT id, title, publisher, obec, okres, kraj, lat, lon FROM boards").fetchall()
+            "SELECT id, title, publisher, obec, okres, kraj, lat, lon, notice_count FROM boards"
+        ).fetchall()
+        name, okres = split_place(place)
         if radius_km:
-            candidates = find_place(self.store, place)
-            if not candidates:
-                return set(), PlaceFilter(name=place, matched_boards=0, radius_km=radius_km)
-            centre = candidates[0]
-            ids = {r["id"] for r in rows if r["lat"] is not None
-                   and distance_km(centre["lat"], centre["lon"], r["lat"], r["lon"]) <= radius_km}
-            return ids, PlaceFilter(name=place, matched_boards=len(ids), radius_km=radius_km,
-                                    centre=centre, other_candidates=candidates[1:6])
-        want = _norm(re.sub(r"^(okres|kraj|obec|město|mesto)\s+", "", place.strip(), flags=re.I))
-        # whole words only: "Plzeň" is the city, not "Plzeňský kraj" or the "Plzeň-jih" district
+            return self._boards_near(rows, place, name, okres, radius_km)
+        kind = None
+        if m := re.match(r"^(okres|kraj|obec|město|mesto)\s+(.+)$", name.strip(), flags=re.I):
+            kind, name = m.group(1).casefold(), m.group(2)
+            kind = {"mesto": "obec", "město": "obec"}.get(kind, kind)
+        want = _norm(name.strip())
+        if okres:
+            want_okres = _norm(re.sub(r"^okres\s+", "", okres, flags=re.I))
+            ids = {r["id"] for r in rows
+                   if _norm(r["obec"]) == want and _norm(r["okres"]) == want_okres}
+            return ids, PlaceFilter(name=place, matched_boards=len(ids))
+        towns: dict[tuple, list] = {}
+        if kind in (None, "obec"):
+            for r in rows:
+                if _norm(r["obec"]) == want:
+                    towns.setdefault((r["obec"], r["okres"]), []).append(r)
+        districts = [r for r in rows if _norm(r["okres"]) == want] if kind in (None, "okres") \
+            else []
+        if towns:
+            ranked = sorted(towns.items(), key=lambda kv: -sum(r["notice_count"] or 0
+                                                               for r in kv[1]))
+            (town, town_okres), chosen = ranked[0]
+            others = [{"query": f"{t}, okres {o}", "okres": o, "boards": len(bs)}
+                      for (t, o), bs in ranked[1:]]
+            if districts and kind is None:
+                others.append({"query": f"okres {districts[0]['okres']}",
+                               "boards": len(districts)})
+            return ({r["id"] for r in chosen},
+                    PlaceFilter(name=f"{town}, okres {town_okres}" if town_okres else town,
+                                matched_boards=len(chosen), other_candidates=others))
+        if districts:
+            return ({r["id"] for r in districts},
+                    PlaceFilter(name=f"okres {districts[0]['okres']}",
+                                matched_boards=len(districts)))
+        # a region ("Jihomoravský kraj") or an office by name ("Ministerstvo vnitra"):
+        # whole words only, so "Plzeň" is not "Plzeňský kraj" or "Plzeň-jih"
         pattern = re.compile(rf"(?<![\w-]){re.escape(want)}(?![\w-])") if want else None
         ids = set()
         for r in rows:
-            fields = [r["obec"], r["okres"], r["kraj"], r["title"], r["publisher"]]
+            fields = [r["kraj"]] if kind == "kraj" else [r["obec"], r["okres"], r["kraj"],
+                                                          r["title"], r["publisher"]]
             if pattern and any(pattern.search(_norm(f)) for f in fields):
                 ids.add(r["id"])
         return ids, PlaceFilter(name=place, matched_boards=len(ids))
+
+    def _boards_near(self, rows, place: str, name: str, okres: str | None,
+                     radius_km: float) -> tuple[set[str], PlaceFilter]:
+        candidates = find_place(self.store, name)
+        if okres:
+            want = _norm(re.sub(r"^okres\s+", "", okres, flags=re.I))
+            candidates = [c for c in candidates if _norm(c.get("okres")) == want]
+        if not candidates:
+            return set(), PlaceFilter(name=place, matched_boards=0, radius_km=radius_km)
+        notices: dict[tuple, int] = {}
+        for r in rows:
+            key = (_norm(r["obec"]), _norm(r["okres"]))
+            notices[key] = notices.get(key, 0) + (r["notice_count"] or 0)
+        # the namesake with a covered board (and the most notices) first; RÚIAN order otherwise
+        candidates = sorted(candidates, key=lambda c: -notices.get(
+            (_norm(c["name"]), _norm(c.get("okres"))), 0))
+        centre = candidates[0]
+        ids = {r["id"] for r in rows if r["lat"] is not None
+               and distance_km(centre["lat"], centre["lon"], r["lat"], r["lon"]) <= radius_km}
+        others = [{"query": f"{c['name']}, okres {c['okres']}", **c} for c in candidates[1:6]]
+        return ids, PlaceFilter(name=f"{centre['name']}, okres {centre['okres']}"
+                                if centre.get("okres") else place,
+                                matched_boards=len(ids), radius_km=radius_km, centre=centre,
+                                other_candidates=others)
 
     def _notice_ids(self, board_ids: set[str] | None, posted_after: str | None,
                     include_removed: bool) -> set[int] | None:
@@ -196,15 +292,20 @@ class NoticeService:
     # --- operations -------------------------------------------------------------------------
 
     def search(self, query: str, *, place: str | None = None, radius_km: float | None = None,
-               posted_after: str | None = None, include_removed: bool = False, limit: int = 10
+               posted_after: str | None = None, include_removed: bool = False, limit: int = 10,
+               max_per_office: int | None = None, offset: int = 0
                ) -> tuple[list[NoticeHit], PlaceFilter | None]:
+        """max_per_office: a hard cap per office (1 = one notice from each office, for a
+        question over a whole district). Without it, one office gets at most PER_OFFICE
+        places before the others and only then the rest. offset pages through the ranking."""
         board_ids, pf = (self.boards_for_place(place, radius_km) if place else (None, None))
         allowed = self._notice_ids(board_ids, posted_after, include_removed=include_removed)
-        ranked = self._prefer_recent(self.index.search(query, limit=max(limit * 6, 60),
-                                                       allowed=allowed))
+        want = offset + limit
+        pool = max(want * 6, 60) if not max_per_office else max(want * 20 // max_per_office, 300)
+        ranked = self._prefer_recent(self.index.search(query, limit=pool, allowed=allowed))
         if pf and pf.centre and pf.radius_km:
             ranked = self._prefer_near(ranked, pf.centre, pf.radius_km)
-        ranked = self._diversify(ranked, limit)
+        ranked = self._diversify(ranked, want, cap=max_per_office)[offset:]
         passages = {nid: p for nid, _, p in ranked}
         return self._hits([nid for nid, _, _ in ranked], pf.centre if pf else None,
                           passages), pf
@@ -232,7 +333,7 @@ class NoticeService:
         return sorted(((nid, score * weight(nid), p) for nid, score, p in ranked),
                       key=lambda r: -r[1])
 
-    def _diversify(self, ranked: list, limit: int) -> list:
+    def _diversify(self, ranked: list, limit: int, cap: int | None = None) -> list:
         """At most PER_OFFICE notices from one office before others get a turn, so a big
         city with several boards (Brno) does not fill every place. If there are not enough
         other offices, the rest is filled in rank order."""
@@ -242,12 +343,12 @@ class NoticeService:
         taken, rest, count = [], [], {}
         for r in ranked:
             office = offices.get(r[0], (None,))[0]
-            if count.get(office, 0) < PER_OFFICE:
+            if count.get(office, 0) < (cap or PER_OFFICE):
                 count[office] = count.get(office, 0) + 1
                 taken.append(r)
             else:
                 rest.append(r)
-        return (taken + rest)[:limit]
+        return (taken if cap else taken + rest)[:limit]
 
     def _prefer_recent(self, ranked: list) -> list:
         """Re-rank so that, among similar matches, current notices come first.
@@ -293,7 +394,7 @@ class NoticeService:
             "SELECT id, name, url, status, pages, text, text_z FROM documents WHERE notice_id=?"
             " ORDER BY id", (notice_id,)).fetchall()
         fresh = self._read_now(notice_id, rows)
-        texts, budget = [], max_chars
+        texts, bodies = [], []
         for d in rows:
             entry = {"name": d["name"], "url": d["url"], "status": d["status"],
                      "pages": d["pages"]}
@@ -307,10 +408,14 @@ class NoticeService:
                 if got.status == "ocr" and got.pages and got.pages > READ_NOW_OCR_PAGES:
                     entry["note"] = (f"scan: only the first {READ_NOW_OCR_PAGES} of {got.pages}"
                                      " pages read now; the full text comes with the nightly run")
-            part = text[:max(budget, 0)]
-            budget -= len(part)
-            entry.update(chars=len(text), text=part, truncated=len(part) < len(text))
+            if hint := graphic_hint(entry["status"], text, entry["pages"]):
+                entry["hint"] = hint
             texts.append(entry)
+            bodies.append(text)
+        for entry, text, share in zip(texts, bodies, share_budget([len(t) for t in bodies],
+                                                                   max_chars), strict=True):
+            part = text[:share]
+            entry.update(chars=len(text), text=part, truncated=len(part) < len(text))
         hit = hits[0]
         for ref in hit.documents:  # keep the summary in step with what was just read
             for d in rows:
@@ -356,8 +461,24 @@ class NoticeService:
                                                  pages=got.pages)
         return out
 
-    def boards(self, place: str | None = None, radius_km: float | None = None) -> list[BoardInfo]:
-        ids = self.boards_for_place(place, radius_km)[0] if place else None
+    def boards_summary(self, place: str | None = None, radius_km: float | None = None
+                       ) -> tuple[list[BoardInfo], dict, PlaceFilter | None]:
+        """The boards, a count by feed status (ok / broken) and how the place was understood."""
+        ids, pf = self.boards_for_place(place, radius_km) if place else (None, None)
+        boards = self.boards(ids=ids)
+        by_status: dict[str, int] = {}
+        for b in boards:
+            by_status[b.status or "never fetched"] = by_status.get(b.status or "never fetched",
+                                                                     0) + 1
+        ok = by_status.get("ok", 0)
+        summary = {"boards": len(boards), "ok": ok, "broken": len(boards) - ok,
+                   "by_status": by_status}
+        return boards, summary, pf
+
+    def boards(self, place: str | None = None, radius_km: float | None = None,
+               ids: set[str] | None = None) -> list[BoardInfo]:
+        if ids is None and place:
+            ids = self.boards_for_place(place, radius_km)[0]
         out = []
         for r in self.store.db.execute("SELECT * FROM boards ORDER BY publisher, title"):
             if ids is not None and r["id"] not in ids:

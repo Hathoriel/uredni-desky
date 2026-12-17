@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 
 import httpx
@@ -104,7 +105,56 @@ def locate_boards(store: Store, pause: float = 0.2) -> dict:
                      seat.get("nazevKraje"), seat.get("lat"), seat.get("lon"), board_id),
                 )
             counts["located"] += 1
+    counts["branches"] = relocate_branches(store)
     return counts
+
+
+_BRANCH = re.compile(
+    r"\b(?:inspektorát|pracoviště|pobočka|expozitura|územní odbor|krajské ředitelství)"
+    r"\s+(?:pro\s+)?(?P<place>[A-ZÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ][^,;()]+?)\s*$")
+
+
+def branch_place(title: str | None) -> str | None:
+    """'Úřední deska SZPI - inspektorát Plzeň' -> 'Plzeň': a branch board whose office
+    (one IČO for the whole country) would otherwise be placed at the headquarters."""
+    m = _BRANCH.search(title or "")
+    return m.group("place").strip() if m else None
+
+
+def split_place(place: str) -> tuple[str, str | None]:
+    """'Rudice, okres Blansko' / 'Rudice (okres Blansko)' -> ('Rudice', 'Blansko')."""
+    m = re.match(r"^\s*(?P<name>[^,(]+?)\s*(?:,|\()\s*(?:okres\s+)?(?P<okres>[^,)]+?)\s*\)?\s*$",
+                 place, flags=re.I)
+    if m:
+        return m.group("name"), m.group("okres")
+    return place.strip(), None
+
+
+def relocate_branches(store: Store) -> int:
+    """Boards of one office's regional branches (same IČO, so ARES gives the headquarters)
+    placed where the branch is, when its title names the place."""
+    moved = 0
+    for r in store.db.execute("SELECT id, title, obec FROM boards").fetchall():
+        name = branch_place(r["title"])
+        if not name or strip_diacritics(name.casefold()) == strip_diacritics((r["obec"] or "").casefold()):
+            continue
+        try:
+            found = [p for p in find_place(store, name)
+                     if strip_diacritics(p["name"].casefold()) == strip_diacritics(name.casefold())]
+        except httpx.HTTPError:
+            continue
+        if not found:
+            continue
+        p = found[0]
+        kraj = store.db.execute(
+            "SELECT kraj, count(*) c FROM boards WHERE obec=? AND okres=? AND kraj IS NOT NULL"
+            " GROUP BY kraj ORDER BY c DESC LIMIT 1", (p["name"], p["okres"])).fetchone()
+        with store.db:
+            store.db.execute("UPDATE boards SET obec=?, okres=?, kraj=?, lat=?, lon=? WHERE id=?",
+                             (p["name"], p["okres"] or p["name"], kraj["kraj"] if kraj else None,
+                              p["lat"], p["lon"], r["id"]))
+        moved += 1
+    return moved
 
 
 def find_place(store: Store, name: str) -> list[dict]:

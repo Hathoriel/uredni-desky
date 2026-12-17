@@ -396,3 +396,160 @@ def test_board_link_is_never_the_home_page():
     <a href="/vismo/zobraz_dok.asp?ud=2">Úřední deska</a>"""
     assert board_links("https://www.obecbykovice.cz/", html) == [
         "https://www.obecbykovice.cz/vismo/zobraz_dok.asp?ud=2"]
+
+
+# --- dates, labels and duplicates on web boards (feedback 2026-12-17) ---------------------------
+
+def test_generic_date_in_title_is_not_posted():
+    """Vísky: "Pozvánka … - 21.12.2026" was posted on 4.12., a meeting date is no posting date."""
+    html = """<html><body><main><div class="list">
+    <div class="portlet-dokument-container"><div class="nazev">
+      <a href="https://obec.cz/dokument/abc/">Pozvánka na jednání zastupitelstva obce - 21.12.2026</a>
+    </div><div><small>Dokumenty orgánů obce</small></div>
+    <div><small>04.12.2026</small></div><div><small>22.12.2026</small></div></div>
+    <div class="portlet-dokument-container"><div class="nazev">
+      <a href="https://obec.cz/dokument/def/">Návrh rozpočtu obce na rok 2027</a>
+    </div><div><small>03.12.2026</small></div><div><small>---</small></div></div>
+    </div></main></body></html>"""
+    board = parse_generic(html, "https://obec.cz/uredni-deska/")
+    by_url = {n.url: n for n in board.notices}
+    pozvanka = by_url["https://obec.cz/dokument/abc/"]
+    assert pozvanka.posted == date(2026, 12, 4)
+    assert "21.12.2026" in pozvanka.title
+
+
+def test_generic_vyveseno_label_wins_over_a_date_in_the_title():
+    """Rudice: "Vyhláška - zasedání … 16.12.2026 | Vyvěšeno: 7.12.2026 | Sejmuto: 17.12.2026"."""
+    html = """<table><tr class="heading"><td>Název</td><td>Vyvěšeno</td><td>Sejmuto</td><td>Dokument</td></tr>
+    <tr class="row0"><td><span>Název dokumentu:</span> Vyhláška - zasedání zastupitelstva obce 16.12.2026</td>
+    <td><span>Vyvěšeno:</span>7.12.2026</td><td><span>Sejmuto:</span> 17.12.2026</td>
+    <td><ul class="files"><li><a href="/uredni-deska/urednideska/699?task=download">[<span>pdf</span>]</a> [169 kB]</li></ul></td></tr>
+    <tr class="row1"><td><span>Název dokumentu:</span> Oznámení o vyhlášení právního předpisu</td>
+    <td><span>Vyvěšeno:</span>16.12.2026</td><td><span>Sejmuto:</span> 1.1.2027</td>
+    <td><ul class="files"><li><a href="/uredni-deska/urednideska/703?task=download">[<span>pdf</span>]</a></li></ul></td></tr>
+    </table>"""
+    board = parse_generic(html, "https://www.obec.cz/uredni-deska")
+    n = next(x for x in board.notices if "699" in x.url)
+    assert (n.posted, n.relevant_until) == (date(2026, 12, 7), date(2026, 12, 17))
+
+
+ACCORDION = """<html><body><main><div class="panel-group">
+<div class="panel panel-default pt-cv-content-item"><div class="panel-heading pt-cv-title">
+ <a class="panel-title" href="https://obec.cz/pozvanka-na-zasedani-dne-21-12-2026/"> Pozvánka na zasedání zastupitelstva obce dne 21.12.2026 </a>
+</div><div class="panel-collapse collapse"><div class="panel-body"><div class="pt-cv-content">
+ <p><a href="https://obec.cz/wp-content/uploads/2026/12/pozvanka.pdf">Pozvánka na zasedání zastupitelstva obce dne 21.12.2026</a></p>
+ <p>Vyvěšeno: 13.12.2026</p></div>
+ <div class="pt-cv-meta-fields"><time datetime="2026-12-13">13. 12. 2026</time></div></div></div></div>
+<div class="panel panel-default pt-cv-content-item"><div class="panel-heading pt-cv-title">
+ <a class="panel-title" href="https://obec.cz/svazek-vodovodu/"> Svazek vodovodů a kanalizací </a>
+</div><div class="panel-collapse collapse"><div class="panel-body"><div class="pt-cv-content">
+ <p><a href="https://obec.cz/wp-content/uploads/2026/12/oznameni.pdf">Oznámení o zveřejnění</a>
+    <a href="https://obec.cz/wp-content/uploads/2026/12/rozpocet.pdf">Rozpočet Svazku na rok 2027</a></p>
+ <p><a href="https://obec.cz/wp-content/uploads/2026/12/plan.pdf">Střednědobý plán Svazku</a></p>
+ </div><div class="pt-cv-meta-fields"><time>16. 12. 2026</time></div></div></div></div>
+</div></main></body></html>"""
+
+
+def test_generic_accordion_body_files_belong_to_the_heading_notice():
+    """Velenov: the heading links the notice's page, the body its PDFs: one notice each."""
+    board = parse_generic(ACCORDION, "https://obec.cz/uredni-deska/")
+    assert sorted(n.url for n in board.notices) == [
+        "https://obec.cz/pozvanka-na-zasedani-dne-21-12-2026/", "https://obec.cz/svazek-vodovodu/"]
+    by_url = {n.url: n for n in board.notices}
+    pozvanka = by_url["https://obec.cz/pozvanka-na-zasedani-dne-21-12-2026/"]
+    assert pozvanka.posted == date(2026, 12, 13)
+    assert [d.url for d in pozvanka.documents] == ["https://obec.cz/wp-content/uploads/2026/12/pozvanka.pdf"]
+    assert len(by_url["https://obec.cz/svazek-vodovodu/"].documents) == 3
+
+
+def test_generic_link_labels_and_social_links_are_not_notices():
+    """Rudice's rental calendar box and Okrouhlá's weather box sit next to the board."""
+    html = """<html><body><main><table>
+    <tr><td><a href="/uredni-deska/zamer-prodeje-1.html">Záměr prodeje pozemku</a></td><td>1.12.2026</td></tr>
+    <tr><td><a href="/uredni-deska/rozpocet-2.html">Návrh rozpočtu 2027</a></td><td>2.12.2026</td></tr>
+    </table>
+    <div class="box"><p>17.12.2026 <a href="/aktuality/predpoved-pocasi/">Zobrazit více</a></p></div>
+    <div class="moduletable terminy"><h3>Obsazenost</h3>
+      <p><a href="/obsazenost-pronajimanych-prostor">Zobrazit kalendář &gt;&gt;</a> 25.12.2026</p></div>
+    <p><a href="https://www.facebook.com/profile.php?id=615955">Obec na Facebooku</a></p>
+    </main></body></html>"""
+    board = parse_generic(html, "https://www.obec.cz/uredni-deska")
+    titles = sorted(n.title for n in board.notices)
+    assert titles == ["Návrh rozpočtu 2027", "Záměr prodeje pozemku"]
+    assert not detail_documents('<a href="https://www.facebook.com/profile.php?id=1">FB</a>',
+                                "https://www.obec.cz/x")
+
+
+def test_generic_datatable_inside_json_parse_unescapes_its_quotes():
+    """RaabWeb (Vysočany): JSON.parse('[{"title":{"display":"<a href=\\\\\\"\\/x\\\\\\">"…'):
+    the links came out as https://obec.cz/\\"/uredni-deska/…\\"."""
+    js = ('<html><body><script>var bulletin = JSON.parse(\'[{"title":{"display":"<a href=\\\\\\"'
+          '\\/uredni-deska\\/136-pozvanka\\\\\\">Pozv\\u00e1nka na zased\\u00e1n\\u00ed<\\/a>"},'
+          '"published":{"display":"8.12.2026"},"taken_off":{"display":null},'
+          '"files":"<a href=\\\\\\"\\/webfiles\\/dokumenty\\/a.pdf\\\\\\">a.pdf<\\/a>"},'
+          '{"title":{"display":"<a href=\\\\\\"\\/uredni-deska\\/133-vyhlaska\\\\\\">Veřejná vyhláška<\\/a>"},'
+          '"published":{"display":"30.11.2026"},"taken_off":{"display":null},'
+          '"files":"<a href=\\\\\\"\\/webfiles\\/dokumenty\\/b.pdf\\\\\\">b.pdf<\\/a>"}]\');'
+          '</script></body></html>')
+    board = parse_generic(js, "https://www.obec.cz/uredni-deska")
+    urls = sorted(n.url for n in board.notices)
+    assert urls == ["https://www.obec.cz/uredni-deska/133-vyhlaska",
+                    "https://www.obec.cz/uredni-deska/136-pozvanka"]
+    assert all('"' not in d.url for n in board.notices for d in n.documents)
+
+
+def test_settle_web_notices_drops_future_dates_and_attachment_duplicates(tmp_path):
+    from uredni_desky.harvest import settle_web_notices
+    from uredni_desky.ofn import Board, Document, Notice
+
+    store = Store(tmp_path / "t.sqlite")
+    store.upsert_boards([{"id": "web:1", "feed_url": "https://obec.cz/uredni-deska/",
+                          "format": "generic"}])
+
+    def notice(key, posted=None, docs=()):
+        return Notice(key=key, iri=None, url=key, title=f"Oznámení {key[-6:]}", posted=posted,
+                      relevant_until=None, ref_number=None,
+                      documents=tuple(Document(url=u, name=None) for u in docs))
+
+    pdf = "https://obec.cz/files/pozvanka.pdf"
+    first = [notice("https://obec.cz/a/", date(2026, 12, 1)),
+             notice("https://obec.cz/b/", date(2026, 12, 25), [pdf])]
+    board = store.boards()[0]
+    today = date(2026, 12, 17)
+    settled = settle_web_notices(store, board, first, today)
+    assert [n.posted for n in settled] == [date(2026, 12, 1), None]  # first read: undated
+    store.sync_board("web:1", Board(page_url=None, operator_ico=None, notices=settled))
+
+    board = store.boards()[0]
+    later = [*first, notice(pdf, date(2026, 12, 13), [pdf]), notice("https://obec.cz/c/")]
+    settled = settle_web_notices(store, board, later, today)
+    assert [n.key for n in settled] == ["https://obec.cz/a/", "https://obec.cz/b/",
+                                         "https://obec.cz/c/"]
+    assert settled[-1].posted == today  # new on a board read before: the day it appeared
+
+
+def test_notices_a_fixed_parser_no_longer_lists_are_deleted_not_kept_as_history(tmp_path):
+    from uredni_desky.harvest import drop_misread
+    from uredni_desky.ofn import Board, Document, Notice
+
+    store = Store(tmp_path / "t.sqlite")
+    store.upsert_boards([{"id": "web:1", "feed_url": "https://obec.cz/ud", "format": "generic"}])
+
+    def notice(url, title, docs=()):
+        return Notice(key=url, iri=None, url=url, title=title, posted=None, relevant_until=None,
+                      ref_number=None, documents=tuple(Document(url=u, name=None) for u in docs))
+
+    pdf = "https://obec.cz/pozvanka.pdf"
+    before = [notice("https://obec.cz/pozvanka/", "Pozvánka"), notice(pdf, "Pozvánka", [pdf]),
+              notice("https://obec.cz/kalendar", "Zobrazit kalendář >>"),
+              notice("https://obec.cz/stara", "Oznámení, které úřad sejmul")]
+    store.sync_board("web:1", Board(None, None, before), "2026-12-16T05:00:00+00:00")
+    store.db.execute("UPDATE documents SET status='text', text='Zasedání 21.12.' WHERE url=?", (pdf,))
+    after = [notice("https://obec.cz/pozvanka/", "Pozvánka", [pdf])]
+    store.sync_board("web:1", Board(None, None, after), "2026-12-17T05:00:00+00:00")
+    assert drop_misread(store, "web:1", "2026-12-17T05:00:00+00:00") == 2
+    left = {r["url"]: r["removed_at"] for r in store.db.execute("SELECT url, removed_at FROM notices")}
+    assert left == {"https://obec.cz/pozvanka/": None,
+                    "https://obec.cz/stara": "2026-12-17T05:00:00+00:00"}  # a real take-down
+    assert [tuple(r) for r in store.db.execute("SELECT status, text FROM documents")] == [
+        ("text", "Zasedání 21.12.")]
