@@ -15,9 +15,13 @@ from .embeddings import CachedEmbedder, SentenceTransformerEmbedder
 from .index import Index, Passage, document_text
 from .lexical import strip_diacritics
 from .places import distance_km, find_place, split_place
-from .store import EXCLUDE_SQL, Store
+from .store import EXCLUDE_SQL, PERSONAL_DATA_PUBLISHERS, Store
 
 SNIPPET_CHARS = 400
+
+
+def read_now_enabled() -> bool:
+    return os.environ.get("UREDNI_DESKY_READ_NOW", "1") != "0"
 
 
 class DocumentRef(BaseModel):
@@ -25,6 +29,8 @@ class DocumentRef(BaseModel):
     url: str
     text_status: str = Field(description="text, ocr (scanned, read by OCR), scan (waiting for OCR), empty, skipped, "
                                          "failed or pending")
+    hint: str | None = Field(None, exclude_if=lambda v: v is None,
+                             description="How to get the text of a document not read yet")
 
 
 class NoticeHit(BaseModel):
@@ -72,6 +78,8 @@ NEAR_FLOOR = 0.7  # weight of a notice at the edge of the radius
 PER_OFFICE = 3  # notices from one office before other offices get a turn
 READ_NOW_DOCS = 3  # unread documents get_notice fetches itself, per call
 READ_NOW_OCR_PAGES = 3  # of a scan, while an agent waits
+UNREAD = ("pending", "scan")  # statuses get_notice reads on demand
+UNREAD_HINT = "not read yet: get_notice with this notice_id downloads and reads it now"
 READ_CACHE_SIZE = 500
 _READ_CACHE: dict = {}  # document id -> Extracted, for a snapshot that cannot be written
 
@@ -287,6 +295,12 @@ class NoticeService:
                 url=r["url"], documents=docs.get(nid, []), snippet=snippet, distance_km=dist,
                 removed=r["removed_at"] is not None,
             ))
+            # never promised for what get_notice does not read: personal notices and courts
+            if (read_now_enabled() and not r["personal"]
+                    and r["publisher"] not in PERSONAL_DATA_PUBLISHERS):
+                for ref in hits[-1].documents:
+                    if ref.text_status in UNREAD:
+                        ref.hint = UNREAD_HINT
         return hits
 
     # --- operations -------------------------------------------------------------------------
@@ -394,7 +408,7 @@ class NoticeService:
         if not hits:
             return None
         rows = self.store.db.execute(
-            "SELECT id, name, url, status, pages, text, text_z FROM documents WHERE notice_id=?"
+            "SELECT id, name, url, status, pages, text, text_z, error FROM documents WHERE notice_id=?"
             " ORDER BY id", (notice_id,)).fetchall()
         numbered = list(enumerate(rows, 1))
         if document is not None:
@@ -410,11 +424,14 @@ class NoticeService:
         for number, d in numbered:
             entry = {"document": number, "name": d["name"], "url": d["url"], "status": d["status"],
                      "pages": d["pages"]}
+            if d["error"] and d["status"] not in ("text", "ocr"):
+                entry["error"] = d["error"]  # why the nightly run could not read it
             text = document_text(d) or ""
             if d["id"] in fresh:
                 got = fresh[d["id"]]
                 text = got.text or ""
                 entry.update(status=got.status, pages=got.pages, read_now=True)
+                entry.pop("error", None)
                 if got.error:  # e.g. the office's server did not answer: say so, not just "failed"
                     entry["error"] = got.error
                 if got.status == "ocr" and got.pages and got.pages > READ_NOW_OCR_PAGES:
@@ -435,15 +452,16 @@ class NoticeService:
             for d in rows:
                 if d["id"] in fresh and d["url"] == ref.url and fresh[d["id"]].text:
                     ref.text_status = fresh[d["id"]].status
+            ref.hint = None  # this is the call the hint asks for
         return NoticeDetail(**hit.model_dump(), document_texts=texts)
 
     def _read_now(self, notice_id: int, rows) -> dict:
         """Documents the nightly run has not read yet, fetched and read now (a few, in
         parallel). Never for notices addressed to a person or from courts: those are not
         read at all. Kept in the store when it is writable, else in memory."""
-        if os.environ.get("UREDNI_DESKY_READ_NOW", "1") == "0":
+        if not read_now_enabled():
             return {}
-        waiting = [d for d in rows if d["status"] in ("pending", "scan")][:READ_NOW_DOCS]
+        waiting = [d for d in rows if d["status"] in UNREAD][:READ_NOW_DOCS]
         if not waiting:
             return {}
         allowed = self.store.db.execute(

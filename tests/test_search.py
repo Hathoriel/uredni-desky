@@ -395,6 +395,41 @@ def test_get_notice_says_why_reading_now_failed(service, monkeypatch):
                                     (doc,)).fetchone()[0] == "pending"
 
 
+def test_unread_document_points_to_get_notice(service, monkeypatch):
+    nid, doc = _pending_notice(service, "Záměr prodeje pozemku")
+
+    def ref():
+        return service._hits([nid])[0].documents[0].model_dump()
+
+    assert "hint" not in ref()  # reading on demand is off
+    monkeypatch.setenv("UREDNI_DESKY_READ_NOW", "1")
+    assert "get_notice" in ref()["hint"]
+    with service.store.db:
+        service.store.db.execute("UPDATE notices SET personal=1 WHERE id=?", (nid,))
+    assert "hint" not in ref()  # never read, so not promised
+    with service.store.db:
+        service.store.db.execute("UPDATE notices SET personal=0 WHERE id=?", (nid,))
+        service.store.db.execute("UPDATE documents SET status='text' WHERE id=?", (doc,))
+    assert "hint" not in ref()
+
+
+def test_get_notice_returns_the_stored_error(service):
+    nid, doc = _pending_notice(service, "Záměr prodeje pozemku")
+    service.store.save_document(doc, status="failed", error="HTTP 404")
+    entry = service.notice(nid).document_texts[0]
+    assert entry["status"] == "failed" and entry["error"] == "HTTP 404"
+
+
+def test_taken_down_notices_are_read_last(service):
+    before = [r["id"] for r in service.store.pending_documents()]
+    nid = service.store.db.execute("SELECT notice_id FROM documents WHERE id=?",
+                                   (before[0],)).fetchone()[0]
+    with service.store.db:
+        service.store.db.execute("UPDATE notices SET removed_at='2026-12-16' WHERE id=?", (nid,))
+    after = [r["id"] for r in service.store.pending_documents()]
+    assert len(after) == len(before) > 1 and after[-1] == before[0]
+
+
 @pytest.fixture
 def namesakes(tmp_path):
     """Two Rudices, a town and a district both called Blansko, an SZPI branch."""

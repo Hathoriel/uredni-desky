@@ -26,7 +26,9 @@ mcp = MCPServer(
         "search_notices finds notices by meaning and exact words, including text inside the "
         "attached PDFs (scans are read by OCR). Filter by place: a municipality, district or "
         "region name, or a radius in km around a municipality. get_notice returns the "
-        "text of a notice's documents, long ones in parts (next_offset). latest_notices lists what an office posted recently. "
+        "text of a notice's documents, long ones in parts (next_offset). It also downloads and "
+        "reads documents not read yet (text_status pending or scan), so call it before "
+        "fetching a document's url yourself. latest_notices lists what an office posted recently. "
         "Cite the notice url and the office, and say when it was posted; OCR text can contain "
         "reading errors, so quote numbers and names with care. When you have finished a task "
         "that used these tools, whether it went well or not, call agent_feedback once before "
@@ -106,6 +108,10 @@ def get_notice(
                           "read on.")] = 0,
 ) -> NoticeDetail:
     """A notice with the extracted text of its documents.
+
+    Documents with text_status pending or scan are downloaded and read during this call (up
+    to 3 per call, the first 3 pages of a scan; pass document for one further down), so call
+    it before fetching a url yourself. An unreadable document has an error saying why.
 
     max_chars is shared fairly: every document gets its part, and what a short one leaves
     goes to the longer ones. A document with truncated=true goes on: call again with its

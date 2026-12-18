@@ -255,10 +255,12 @@ class Store:
         sql = (
             "SELECT d.id, d.url, d.name, n.board_id FROM documents d JOIN notices n"
             " ON n.id = d.notice_id JOIN boards b ON b.id = n.board_id"
-            " WHERE d.status=? AND n.removed_at IS NULL"
+            " WHERE d.status=?"
             + ("" if include_personal else EXCLUDE_SQL)
             # newest first; a mistyped date far in the future (5201-05-16) does not jump the queue
-            + " ORDER BY CASE WHEN n.posted > date('now', '+1 day') THEN '' ELSE n.posted END"
+            # notices already taken down come last: their files often stay online for a while
+            + " ORDER BY n.removed_at IS NOT NULL,"
+            " CASE WHEN n.posted > date('now', '+1 day') THEN '' ELSE n.posted END"
             " DESC, d.id"
         )
         if limit:
