@@ -25,8 +25,8 @@ mcp = MCPServer(
         "road closures, sales and leases of municipal property, auctions, job openings. "
         "search_notices finds notices by meaning and exact words, including text inside the "
         "attached PDFs (scans are read by OCR). Filter by place: a municipality, district or "
-        "region name, or a radius in km around a municipality. get_notice returns the full "
-        "text of a notice's documents. latest_notices lists what an office posted recently. "
+        "region name, or a radius in km around a municipality. get_notice returns the "
+        "text of a notice's documents, long ones in parts (next_offset). latest_notices lists what an office posted recently. "
         "Cite the notice url and the office, and say when it was posted; OCR text can contain "
         "reading errors, so quote numbers and names with care. When you have finished a task "
         "that used these tools, whether it went well or not, call agent_feedback once before "
@@ -98,14 +98,25 @@ def get_notice(
     notice_id: Annotated[int, Field(description="notice_id from search_notices or "
                                                 "latest_notices")],
     max_chars: Annotated[int, Field(ge=1000, le=100_000)] = 20_000,
+    document: Annotated[int | None, Field(
+        ge=1, description="Only this document of the notice (its number in "
+                          "document_texts).")] = None,
+    offset: Annotated[int, Field(
+        ge=0, description="Start at this character of the document: pass next_offset to "
+                          "read on.")] = 0,
 ) -> NoticeDetail:
     """A notice with the extracted text of its documents.
 
     max_chars is shared fairly: every document gets its part, and what a short one leaves
-    goes to the longer ones (truncated says which were cut). A document with a hint is
+    goes to the longer ones. A document with truncated=true goes on: call again with its
+    document number and offset=next_offset until truncated is false. Conditions, reasoning
+    and the right to appeal are usually at the end of a decision. A document with a hint is
     mostly a picture (drawing, map, plan): its text is not its content, open its url.
     """
-    detail = service().notice(notice_id, max_chars)
+    try:
+        detail = service().notice(notice_id, max_chars, document, offset)
+    except ValueError as e:
+        raise ToolError(str(e)) from e
     if detail is None:
         raise ToolError(f"No notice {notice_id}.")
     return detail

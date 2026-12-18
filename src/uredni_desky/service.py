@@ -386,17 +386,29 @@ class NoticeService:
             f" LIMIT {int(limit)}", list(allowed))]
         return self._hits(ids, pf.centre if pf else None), pf
 
-    def notice(self, notice_id: int, max_chars: int = 20_000) -> NoticeDetail | None:
+    def notice(self, notice_id: int, max_chars: int = 20_000, document: int | None = None,
+               offset: int = 0) -> NoticeDetail | None:
+        """The notice and the text of its documents, or of one of them (document, from 1)
+        starting at a character offset: how a text longer than max_chars is read to its end."""
         hits = self._hits([notice_id])
         if not hits:
             return None
         rows = self.store.db.execute(
             "SELECT id, name, url, status, pages, text, text_z FROM documents WHERE notice_id=?"
             " ORDER BY id", (notice_id,)).fetchall()
+        numbered = list(enumerate(rows, 1))
+        if document is not None:
+            if not 1 <= document <= len(rows):
+                raise ValueError(f"Notice {notice_id} has {len(rows)} document(s), "
+                                 f"there is no document {document}.")
+            numbered = [numbered[document - 1]]
+        elif offset and len(rows) > 1:
+            raise ValueError("offset needs document: the number of the document to continue.")
+        rows = [d for _, d in numbered]
         fresh = self._read_now(notice_id, rows)
         texts, bodies = [], []
-        for d in rows:
-            entry = {"name": d["name"], "url": d["url"], "status": d["status"],
+        for number, d in numbered:
+            entry = {"document": number, "name": d["name"], "url": d["url"], "status": d["status"],
                      "pages": d["pages"]}
             text = document_text(d) or ""
             if d["id"] in fresh:
@@ -412,10 +424,12 @@ class NoticeService:
                 entry["hint"] = hint
             texts.append(entry)
             bodies.append(text)
-        for entry, text, share in zip(texts, bodies, share_budget([len(t) for t in bodies],
-                                                                   max_chars), strict=True):
-            part = text[:share]
-            entry.update(chars=len(text), text=part, truncated=len(part) < len(text))
+        shares = share_budget([max(len(t) - offset, 0) for t in bodies], max_chars)
+        for entry, text, share in zip(texts, bodies, shares, strict=True):
+            end = offset + share
+            entry.update(chars=len(text), text=text[offset:end], truncated=end < len(text))
+            if end < len(text):
+                entry["next_offset"] = end
         hit = hits[0]
         for ref in hit.documents:  # keep the summary in step with what was just read
             for d in rows:

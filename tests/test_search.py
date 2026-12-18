@@ -497,6 +497,30 @@ def test_get_notice_gives_every_document_its_share(service):
     assert texts[1]["text"].startswith("Druhý dokument")
 
 
+def test_get_notice_reads_a_long_document_to_its_end(service):
+    nid = service.search("uzavírka")[0][0].notice_id
+    full = "".join(f"{i}. podmínka. " for i in range(300)) + "Lze se odvolat do 15 dnů."
+    with service.store.db:
+        service.store.db.execute("UPDATE documents SET text=? WHERE notice_id=?", (full, nid))
+        service.store.db.execute(
+            "INSERT INTO documents (notice_id, name, url, status, text, pages)"
+            " VALUES (?, 'b.pdf', 'https://example.cz/files/b.pdf', 'text', 'Mapa', 1)", (nid,))
+    part = service.notice(nid, 1000).document_texts[0]
+    read = part["text"]
+    while part["truncated"]:
+        [part] = service.notice(nid, 1000, part["document"], part["next_offset"]).document_texts
+        read += part["text"]
+    assert read == full and "next_offset" not in part
+    [second] = service.notice(nid, document=2).document_texts
+    assert (second["document"], second["text"]) == (2, "Mapa")
+    [past] = service.notice(nid, document=2, offset=99).document_texts
+    assert past["text"] == "" and not past["truncated"]
+    with pytest.raises(ValueError, match="no document 3"):
+        service.notice(nid, document=3)
+    with pytest.raises(ValueError, match="offset needs document"):
+        service.notice(nid, offset=10)
+
+
 def test_branch_boards_are_placed_where_the_branch_is(tmp_path, monkeypatch):
     from uredni_desky import places
 
