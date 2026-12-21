@@ -23,8 +23,10 @@ storage near Karviná", and it searches the notices and the text of their attach
    and marks the ones taken down (`removed_at`). Feeds from one server are fetched two at a
    time. Web boards are read from their list page (and further pages); a notice's
    attachments come from its detail page, opened once when the notice first appears, without
-   the site's header, menus, sidebars and footer. Certificates are verified through the OS trust store (`truststore`), which repairs
-   the incomplete certificate chains many public servers send.
+   the site's header, menus, sidebars and footer. Certificates are verified through the OS trust store (`truststore`). When a server
+   sends an incomplete certificate chain (common on public servers; OpenSSL on Linux cannot
+   repair it), the missing intermediate is fetched from the certificate's "CA Issuers" address,
+   kept in memory, and the connection is retried with full verification against the system roots.
 3. **Places** (`locate`): each office's seat from ARES (business register) and its
    coordinates from RÚIAN (ČÚZK), for "in district X" and "within N km of Y" filters.
 4. **Documents** (`documents`, then `documents --ocr-pass`): downloads attachments, extracts
