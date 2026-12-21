@@ -1,7 +1,8 @@
 """Fetch every board's feed and sync its notices into the store.
 
 Politeness: many boards share a host (kiosek.justice.cz serves hundreds of prosecutor's and
-court offices), so requests are limited per host as well as overall.
+court offices) or a server (hosting companies), so requests are limited per host, per server
+and overall.
 """
 
 from __future__ import annotations
@@ -12,7 +13,6 @@ import json
 import multiprocessing
 import queue
 import re
-import zlib
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
@@ -21,7 +21,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from .discover import board_links
-from .http import client
+from .http import client, servers_of
 from .ofn import Board, NotABoard, parse_board
 from .store import PERSONAL_DATA_PUBLISHERS, Store, now
 from .webboards import (
@@ -44,6 +44,9 @@ from .webboards import (
 )
 
 MAX_FEED_BYTES = 50_000_000
+PER_SERVER = 3  # boards read at once from one hosting network
+GIVE_UP_AFTER = 8  # timeouts in a row: leave the server alone for this round
+RETRY_AFTER = 60.0  # seconds before boards that did not answer get a second try
 _BOARD_HOST = re.compile(r"^(ud|ude|deska|edeska|e-deska|urednideska|uredni-deska)[.-]|"
                          r"-ud\.", re.I)  # ud.obec.cz, obec-ud.e-obec.cz
 MAX_DETAILS = 200  # detail pages opened per web board and run (first run of a big board)
@@ -297,21 +300,25 @@ async def harvest(
     def known(board) -> set[str]:
         return store.detailed_keys(board["id"]) if board["format"] != "ofn" else set()
 
+    servers = await servers_of(b["feed_url"] for b in boards)
     if processes <= 1:
-        await _fetch_all(boards, known, save, concurrency, per_host)
+        await _fetch_all(boards, known, save, concurrency, per_host, servers)
         return dict(total)
 
     # Reading pages keeps one core busy, and a busy event loop times out on connections that
     # were fine. So several processes fetch and parse; only this one writes to the store.
     by_id = {b["id"]: b for b in boards}
     shards: list[list[tuple[dict, set[str]]]] = [[] for _ in range(processes)]
-    for b in boards:  # one site stays in one process: per_host holds for it
-        host = urlsplit(b["feed_url"]).netloc
-        shards[zlib.crc32(host.encode()) % processes].append((dict(b), known(b)))
+    groups = defaultdict(list)
+    for b in boards:  # one server stays in one process, so its limit holds
+        groups[servers[urlsplit(b["feed_url"]).hostname or ""]].append(b)
+    for group in sorted(groups.values(), key=len, reverse=True):
+        min(shards, key=len).extend((dict(b), known(b)) for b in group)
     context = multiprocessing.get_context("spawn")
     results = context.Queue(maxsize=200)
     workers = [context.Process(target=_fetch_shard, daemon=True,
-                               args=(shard, results, max(1, concurrency // processes), per_host))
+                               args=(shard, results, max(1, concurrency // processes), per_host,
+                                     servers))
                for shard in shards]
     for w in workers:
         w.start()
@@ -334,15 +341,26 @@ async def harvest(
 
 
 async def _fetch_all(boards, known: Callable, done: Callable, concurrency: int,
-                     per_host: int) -> None:
-    """Fetch and parse the boards; done(board, status, parsed, error, validators) for each."""
+                     per_host: int, servers: dict[str, str]) -> None:
+    """Fetch and parse the boards; done(board, status, parsed, error, validators) for each.
+    Boards whose server did not answer are tried once more at the end."""
+    silent: list = []
+    timeouts: Counter[str] = Counter()  # in a row, per server
     hosts: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(per_host))
+    per_server: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(PER_SERVER))
     overall = asyncio.Semaphore(concurrency)
     async with client(concurrency * 2) as http:
 
-        async def one(board) -> None:
-            host = urlsplit(board["feed_url"]).netloc
-            async with hosts[host], overall:
+        async def one(board, last_try: bool = False) -> None:
+            url = urlsplit(board["feed_url"])
+            server = servers.get(url.hostname or "", url.netloc)
+            async with hosts[url.netloc], per_server[server], overall:
+                if timeouts[server] >= GIVE_UP_AFTER:
+                    if last_try:
+                        done(board, "error", None, "server stopped answering", (None, None))
+                    else:
+                        silent.append(board)
+                    return
                 # validators only for a board whose last fetch went through, so a fixed
                 # parser re-reads feeds that failed before
                 ok = board["last_status"] == "ok"
@@ -356,16 +374,26 @@ async def _fetch_all(boards, known: Callable, done: Callable, concurrency: int,
                         status, parsed, error, validators = await fetch_board(
                             http, board["feed_url"], board["etag"] if ok else None,
                             board["last_modified"] if ok else None)
+                    timeouts[server] = 0
                 except (httpx.HTTPError, OSError) as e:
+                    if isinstance(e, httpx.TimeoutException):
+                        timeouts[server] += 1
+                        if not last_try:
+                            silent.append(board)
+                            return
                     status, parsed, error = "error", None, f"{type(e).__name__}: {e}"[:300]
                     validators = (None, None)
             done(board, status, parsed, error, validators)
 
         await asyncio.gather(*(one(b) for b in boards))
+        if silent:
+            await asyncio.sleep(RETRY_AFTER)
+            timeouts.clear()
+            await asyncio.gather(*(one(b, last_try=True) for b in silent))
 
 
 def _fetch_shard(shard: list[tuple[dict, set[str]]], results, concurrency: int,
-                 per_host: int) -> None:
+                 per_host: int, servers: dict[str, str]) -> None:
     """In a process of its own: fetch some boards, send what they hold to harvest()."""
     known = {board["id"]: keys for board, keys in shard}
 
@@ -373,5 +401,5 @@ def _fetch_shard(shard: list[tuple[dict, set[str]]], results, concurrency: int,
         results.put((board["id"], *result))
 
     asyncio.run(_fetch_all([board for board, _ in shard], lambda b: known[b["id"]], done,
-                           concurrency, per_host))
+                           concurrency, per_host, servers))
     results.put(None)

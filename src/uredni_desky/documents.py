@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .http import client
+from .http import client, servers_of
 from .store import Store
 
 MAX_BYTES = 40_000_000
@@ -332,6 +332,7 @@ def http_error(r: httpx.Response, url: str) -> str:
 TRANSIENT_HTTP = {408, 425, 429, 500, 502, 503, 504, 521, 522, 523, 524}
 TRANSIENT_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
 RETRY_DELAYS = (2.0, 10.0)  # within one run
+PER_SERVER = 6  # downloads at once from one hosting network (servers_of)
 RETRY_DAYS = 15  # a document failing transiently stays pending this long (two weekly runs)
 TRANSIENT_PREFIX = "transient since "
 
@@ -421,6 +422,8 @@ async def process_documents(
     ocr = ocr or ocr_pass
     totals: dict[str, int] = defaultdict(int)
     hosts: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(per_host))
+    servers = await servers_of(d["url"] for d in docs)
+    per_server: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(PER_SERVER))
     overall = asyncio.Semaphore(concurrency)
     cpu = asyncio.Semaphore(workers or max(2, (os.cpu_count() or 4) - 1))
     async with client(concurrency * 2) as http:
@@ -440,13 +443,14 @@ async def process_documents(
                 return size, r.headers.get("content-type")
 
         async def one(doc) -> None:
-            host = urlsplit(doc["url"]).netloc
+            url = urlsplit(doc["url"])
+            host, server = url.netloc, servers.get(url.hostname or "", url.netloc)
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "doc"
                 try:
                     for delay in (*RETRY_DELAYS, None):
                         try:
-                            async with hosts[host], overall:
+                            async with hosts[host], per_server[server], overall:
                                 size, content_type = await fetch(doc["url"], path)
                             break
                         except (_Transient, *TRANSIENT_ERRORS):
