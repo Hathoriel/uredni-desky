@@ -302,6 +302,31 @@ def test_nearer_offices_win_among_similar_matches():
     assert [r[0] for r in svc._prefer_near(ranked, centre, 20)] == [1, 2]
 
 
+def test_radius_search_keeps_the_preference_for_recent_notices():
+    import sqlite3
+    from datetime import date, timedelta
+    from types import SimpleNamespace
+
+    from uredni_desky.service import PlaceFilter
+
+    svc = object.__new__(NoticeService)
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE notices (id INTEGER PRIMARY KEY, posted TEXT)")
+    db.executemany("INSERT INTO notices VALUES (?, ?)", [
+        (1, (date.today() - timedelta(days=800)).isoformat()),  # old, slightly better match
+        (2, date.today().isoformat())])
+    svc.store = SimpleNamespace(db=db)
+    svc.__dict__["_index"] = SimpleNamespace(
+        search=lambda query, limit, allowed: [(1, 1.0, None), (2, 0.9, None)])
+    centre = {"lat": 49.95, "lon": 15.8}
+    svc.boards_for_place = lambda place, radius_km: (
+        {"a", "b"}, PlaceFilter(name=place, matched_boards=2, centre=centre, radius_km=radius_km))
+    svc._notice_ids = lambda board_ids, posted_after, include_removed: {1, 2}
+    svc._offices = lambda ids: {1: ("a", 49.9, 15.8), 2: ("b", 49.9, 15.8)}
+    svc._hits = lambda ids, centre, passages=None: ids
+    assert svc.search("stavební povolení", place="Obec", radius_km=20)[0] == [2, 1]
+
+
 def test_agent_feedback_appends_a_line(tmp_path, monkeypatch):
     from uredni_desky import feedback, server
 
@@ -338,6 +363,15 @@ async def test_the_context_is_not_an_argument_agents_see():
 
     [tool] = [t for t in await server.mcp.list_tools() if t.name == "agent_feedback"]
     assert "ctx" not in tool.input_schema["properties"]
+
+
+def test_instructions_say_courts_and_prosecutors_are_not_searched():
+    from uredni_desky import server
+
+    text = server.INSTRUCTIONS
+    assert "courts and prosecutors" in text
+    assert "are not searched" in text
+    assert "personal data" in text
 
 
 def _pending_notice(svc, title):
@@ -456,6 +490,30 @@ def test_get_notice_says_why_reading_now_failed(service, monkeypatch):
                                     (doc,)).fetchone()[0] == "pending"
 
 
+def test_get_notice_tries_a_failed_document_again_unless_it_is_gone(service, monkeypatch):
+    from uredni_desky import documents
+    from uredni_desky.documents import Extracted
+
+    monkeypatch.setenv("UREDNI_DESKY_READ_NOW", "1")
+    calls = []
+    monkeypatch.setattr(documents, "read_now",
+                        lambda url, name, pages: calls.append(url) or Extracted("text", "Kupní cena 500 Kč", 1))
+    nid, doc = _pending_notice(service, "Záměr prodeje pozemku")
+    with service.store.db:
+        service.store.db.execute("UPDATE documents SET status='failed', error='HTTP 404' WHERE id=?",
+                                 (doc,))
+    assert service.notice(nid).document_texts[0]["status"] == "failed"
+    assert not calls  # a missing file stays missing
+    with service.store.db:
+        service.store.db.execute("UPDATE documents SET error='ReadTimeout: timed out' WHERE id=?",
+                                 (doc,))
+    entry = service.notice(nid).document_texts[0]
+    assert entry["text"] == "Kupní cena 500 Kč" and entry["status"] == "text"
+    assert len(calls) == 1
+    assert service.store.db.execute("SELECT status FROM documents WHERE id=?",
+                                    (doc,)).fetchone()[0] == "text"
+
+
 def test_unread_document_points_to_get_notice(service, monkeypatch):
     nid, doc = _pending_notice(service, "Záměr prodeje pozemku")
 
@@ -472,6 +530,29 @@ def test_unread_document_points_to_get_notice(service, monkeypatch):
         service.store.db.execute("UPDATE notices SET personal=0 WHERE id=?", (nid,))
         service.store.db.execute("UPDATE documents SET status='text' WHERE id=?", (doc,))
     assert "hint" not in ref()
+
+
+def test_oversized_notice_is_shortened_in_results(service, tmp_path, monkeypatch):
+    from uredni_desky import server
+
+    long = "Rozpočtové opatření " * 5_000  # 100 000 characters
+    docs = [{"název": {"cs": long if i == 0 else f"Příloha {i}.pdf"},
+             "url": f"https://example.cz/files/rozpocet-{i}.pdf"} for i in range(300)]
+    store = service.store
+    store.upsert_boards([{"id": "velka", "title": "Úřední deska", "publisher": "Obec Velká",
+                          "feed_url": "https://c/1"}])
+    store.sync_board("velka", parse_board(feed(notice(9, **{
+        "název": {"cs": long}, "číslo_jednací": "OV " * 1_000, "dokument": docs}))))
+    Index.build(store, HashEmbedder(), tmp_path / "index")
+    service.__dict__["_index"] = Index.load(tmp_path / "index", HashEmbedder())
+    monkeypatch.setattr(server, "service", lambda: service)
+
+    result = server.search_notices("rozpočtové opatření", limit=1)
+    assert len(result.model_dump_json()) < 20_000
+    [hit] = result.notices
+    assert hit.truncated and hit.documents_total == 300
+    assert len(hit.title) <= 501 and len(hit.documents) < 300
+    assert len(server.get_notice(hit.notice_id, max_chars=1000).documents) == 300
 
 
 def test_get_notice_returns_the_stored_error(service):

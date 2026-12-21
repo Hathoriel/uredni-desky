@@ -351,6 +351,13 @@ def carry_transient(previous_error: str | None, error: str, today: date | None =
     return "pending", f"{TRANSIENT_PREFIX}{since.isoformat()}: {error}"[:300]
 
 
+def permanent_failure(error: str | None) -> bool:
+    """Whether a failed document's error means another try cannot help: the server answered
+    that the file is missing or refused (HTTP 404, 403...), not that it was busy or down."""
+    m = re.match(r"HTTP (\d{3})\b", error or "")
+    return bool(m) and int(m.group(1)) not in TRANSIENT_HTTP
+
+
 class _Transient(Exception):
     pass
 
