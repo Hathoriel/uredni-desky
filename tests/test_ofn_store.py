@@ -281,3 +281,21 @@ async def test_harvest_leaves_a_dead_server_alone(tmp_path, monkeypatch):
     store.upsert_boards([{"id": f"b{n}", "feed_url": f"https://obec{n}.cz/ud"} for n in range(100)])
     assert (await harvest.harvest(store))["error"] == 100
     assert len(calls) <= 2 * (harvest.GIVE_UP_AFTER + harvest.PER_SERVER)
+
+
+async def test_requests_to_one_server_are_spaced_out(monkeypatch):
+    import time
+
+    import httpx
+
+    from uredni_desky import http
+
+    monkeypatch.setattr(http, "SERVER_INTERVAL", 0.05)
+    pace = http.Pace({"a.cz": "net", "b.cz": "net"})
+    started = time.perf_counter()
+    for host in ("a.cz", "b.cz", "a.cz"):
+        await pace(httpx.Request("GET", f"https://{host}/"))
+    assert time.perf_counter() - started >= 0.09  # the third waited for two intervals
+    started = time.perf_counter()
+    await pace(httpx.Request("GET", "https://elsewhere.cz/"))
+    assert time.perf_counter() - started < 0.04

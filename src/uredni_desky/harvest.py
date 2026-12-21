@@ -46,7 +46,7 @@ from .webboards import (
 MAX_FEED_BYTES = 50_000_000
 PER_SERVER = 3  # boards read at once from one hosting network
 GIVE_UP_AFTER = 8  # timeouts in a row: leave the server alone for this round
-RETRY_AFTER = 60.0  # seconds before boards that did not answer get a second try
+RETRY_AFTER = 300.0  # seconds before boards that did not answer get a second try
 _BOARD_HOST = re.compile(r"^(ud|ude|deska|edeska|e-deska|urednideska|uredni-deska)[.-]|"
                          r"-ud\.", re.I)  # ud.obec.cz, obec-ud.e-obec.cz
 MAX_DETAILS = 200  # detail pages opened per web board and run (first run of a big board)
@@ -349,7 +349,7 @@ async def _fetch_all(boards, known: Callable, done: Callable, concurrency: int,
     hosts: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(per_host))
     per_server: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(PER_SERVER))
     overall = asyncio.Semaphore(concurrency)
-    async with client(concurrency * 2) as http:
+    async with client(concurrency * 2, servers) as http:
 
         async def one(board, last_try: bool = False) -> None:
             url = urlsplit(board["feed_url"])
