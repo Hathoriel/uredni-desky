@@ -279,6 +279,32 @@ def test_agent_feedback_appends_a_line(tmp_path, monkeypatch):
     assert entry["problems"] == "radius failed"
 
 
+def test_agent_feedback_over_http_names_the_client_and_the_commit(tmp_path, monkeypatch):
+    from starlette.testclient import TestClient
+
+    from uredni_desky import feedback, server
+
+    monkeypatch.setenv("UREDNI_DESKY_FEEDBACK_DIR", str(tmp_path / "fb"))
+    monkeypatch.setenv("UREDNI_DESKY_CODE_REF", "0123456789abcdef")
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "agent_feedback", "arguments": {"task": "t", "outcome": "answered", "rating": 5}}}
+    with TestClient(server.http_app()) as client:
+        response = client.post("/mcp", json=call, headers={
+            "Accept": "application/json, text/event-stream", "User-Agent": "openai-mcp/1.0.0",
+            "mcp-protocol-version": "2025-06-18"})
+    assert response.json()["result"]["structuredContent"] == {"recorded": True}
+    [entry] = feedback.read(tmp_path)
+    assert entry["client"] == "openai-mcp/1.0.0"
+    assert entry["code"] == "0123456789ab"
+
+
+async def test_the_context_is_not_an_argument_agents_see():
+    from uredni_desky import server
+
+    [tool] = [t for t in await server.mcp.list_tools() if t.name == "agent_feedback"]
+    assert "ctx" not in tool.input_schema["properties"]
+
+
 def _pending_notice(svc, title):
     return svc.store.db.execute("SELECT n.id, d.id FROM notices n JOIN documents d"
                                 " ON d.notice_id = n.id WHERE n.title=?", (title,)).fetchone()
