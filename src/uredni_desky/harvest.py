@@ -45,8 +45,8 @@ from .webboards import (
 
 MAX_FEED_BYTES = 50_000_000
 PER_SERVER = 3  # boards read at once from one server address
-GIVE_UP_AFTER = 8  # timeouts in a row: leave the server alone for this round
-RETRY_AFTER = 300.0  # seconds before boards that did not answer get a second try
+GIVE_UP_AFTER = 8  # failed connections in a row: leave the server alone for this round
+RETRY_AFTER = (300.0, 900.0)  # seconds before each new round of boards that did not answer
 _BOARD_HOST = re.compile(r"^(ud|ude|deska|edeska|e-deska|urednideska|uredni-deska)[.-]|"
                          r"-ud\.", re.I)  # ud.obec.cz, obec-ud.e-obec.cz
 MAX_DETAILS = 200  # detail pages opened per web board and run (first run of a big board)
@@ -340,12 +340,20 @@ async def harvest(
     return dict(total)
 
 
+def _no_answer(e: Exception) -> bool:
+    """The server did not take the connection or did not answer: worth another try later,
+    unlike a bad certificate or a name that does not exist."""
+    if isinstance(e, httpx.ConnectError):
+        return not re.search(r"CERTIFICATE|SSL|Name or service|nodename|No address", str(e))
+    return isinstance(e, httpx.TimeoutException)
+
+
 async def _fetch_all(boards, known: Callable, done: Callable, concurrency: int,
                      per_host: int, servers: dict[str, str]) -> None:
     """Fetch and parse the boards; done(board, status, parsed, error, validators) for each.
-    Boards whose server did not answer are tried once more at the end."""
+    Boards whose server did not answer are tried again at the end."""
     silent: list = []
-    timeouts: Counter[str] = Counter()  # in a row, per server
+    failures: Counter[str] = Counter()  # in a row, per server
     hosts: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(per_host))
     per_server: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(PER_SERVER))
     overall = asyncio.Semaphore(concurrency)
@@ -355,7 +363,7 @@ async def _fetch_all(boards, known: Callable, done: Callable, concurrency: int,
             url = urlsplit(board["feed_url"])
             server = servers.get(url.hostname or "", url.netloc)
             async with hosts[url.netloc], per_server[server], overall:
-                if timeouts[server] >= GIVE_UP_AFTER:
+                if failures[server] >= GIVE_UP_AFTER:
                     if last_try:
                         done(board, "error", None, "server stopped answering", (None, None))
                     else:
@@ -374,10 +382,10 @@ async def _fetch_all(boards, known: Callable, done: Callable, concurrency: int,
                         status, parsed, error, validators = await fetch_board(
                             http, board["feed_url"], board["etag"] if ok else None,
                             board["last_modified"] if ok else None)
-                    timeouts[server] = 0
+                    failures[server] = 0
                 except (httpx.HTTPError, OSError) as e:
-                    if isinstance(e, httpx.TimeoutException):
-                        timeouts[server] += 1
+                    if _no_answer(e):
+                        failures[server] += 1
                         if not last_try:
                             silent.append(board)
                             return
@@ -386,10 +394,14 @@ async def _fetch_all(boards, known: Callable, done: Callable, concurrency: int,
             done(board, status, parsed, error, validators)
 
         await asyncio.gather(*(one(b) for b in boards))
-        if silent:
-            await asyncio.sleep(RETRY_AFTER)
-            timeouts.clear()
-            await asyncio.gather(*(one(b, last_try=True) for b in silent))
+        for i, pause in enumerate(RETRY_AFTER, 1):
+            if not silent:
+                break
+            again = silent.copy()
+            silent.clear()
+            await asyncio.sleep(pause)
+            failures.clear()
+            await asyncio.gather(*(one(b, last_try=i == len(RETRY_AFTER)) for b in again))
 
 
 def _fetch_shard(shard: list[tuple[dict, set[str]]], results, concurrency: int,

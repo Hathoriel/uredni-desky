@@ -251,13 +251,13 @@ async def test_harvest_is_gentle_to_a_shared_server_and_tries_silent_boards_agai
 
     monkeypatch.setattr(harvest, "servers_of", one_server)
     monkeypatch.setattr(harvest, "fetch_board", fetch)
-    monkeypatch.setattr(harvest, "RETRY_AFTER", 0)
+    monkeypatch.setattr(harvest, "RETRY_AFTER", (0, 0))
     store = Store(tmp_path / "t.sqlite")
     store.upsert_boards([{"id": f"b{n}", "feed_url": f"https://obec{n}.cz/ud"} for n in range(8)])
     totals = await harvest.harvest(store)
     assert peak == harvest.PER_SERVER
     assert totals["ok"] == 7 and totals["error"] == 1
-    assert calls["https://obec2.cz/ud"] == 2  # once more, not forever
+    assert calls["https://obec2.cz/ud"] == 3  # two more rounds, not forever
 
 
 async def test_harvest_leaves_a_dead_server_alone(tmp_path, monkeypatch):
@@ -276,11 +276,11 @@ async def test_harvest_leaves_a_dead_server_alone(tmp_path, monkeypatch):
 
     monkeypatch.setattr(harvest, "servers_of", one_server)
     monkeypatch.setattr(harvest, "fetch_board", fetch)
-    monkeypatch.setattr(harvest, "RETRY_AFTER", 0)
+    monkeypatch.setattr(harvest, "RETRY_AFTER", (0, 0))
     store = Store(tmp_path / "t.sqlite")
     store.upsert_boards([{"id": f"b{n}", "feed_url": f"https://obec{n}.cz/ud"} for n in range(100)])
     assert (await harvest.harvest(store))["error"] == 100
-    assert len(calls) <= 2 * (harvest.GIVE_UP_AFTER + harvest.PER_SERVER)
+    assert len(calls) <= 3 * (harvest.GIVE_UP_AFTER + harvest.PER_SERVER)
 
 
 async def test_requests_to_one_server_are_spaced_out(monkeypatch):
@@ -299,3 +299,14 @@ async def test_requests_to_one_server_are_spaced_out(monkeypatch):
     started = time.perf_counter()
     await pace(httpx.Request("GET", "https://elsewhere.cz/"))
     assert time.perf_counter() - started < 0.04
+
+
+def test_only_a_silent_server_is_worth_another_try():
+    import httpx
+
+    from uredni_desky.harvest import _no_answer
+
+    assert _no_answer(httpx.ConnectTimeout(""))
+    assert _no_answer(httpx.ConnectError("All connection attempts failed"))
+    assert not _no_answer(httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate"))
+    assert not _no_answer(httpx.ConnectError("[Errno -2] Name or service not known"))
