@@ -209,7 +209,35 @@ def test_update_reads_documents_in_batches_and_saves_after_each(service, tmp_pat
                                checkpoint=lambda: saved.append(1))
     assert sizes == [2, 2, 1, 0] and report["documents"] == {"text": 5}
     assert len(saved) == 4  # after the harvest and after each batch
-    assert "error" not in report["index"]
+    assert report["failed"] == []
+
+
+def test_restarted_update_does_not_harvest_again(service, tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    from uredni_desky import harvest, places, update
+
+    for name in ("nkod.trig", "discovered.json"):
+        (tmp_path / name).write_text("{}")
+    runs = []
+
+    async def read_boards(store, **_):
+        runs.append(1)
+        if len(runs) == 1:
+            raise OSError("no network")
+        return {"ok": 3, "error": 2}  # two boards failed, the harvest did not
+
+    monkeypatch.setattr(places, "locate_boards", lambda store: {})
+    monkeypatch.setattr(harvest, "harvest", read_boards)
+
+    def run():
+        return update.run_update(tmp_path, lambda line: None, documents_limit=0, ocr_limit=0,
+                                 embedder=HashEmbedder(), harvest_every=timedelta(hours=12))
+
+    assert run()["failed"] == ["harvest"]
+    assert run()["failed"] == []
+    assert "skipped" in run()["harvest"]
+    assert len(runs) == 2
 
 
 def test_lexical_only_mode_needs_no_model(service, tmp_path, monkeypatch):

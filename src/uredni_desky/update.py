@@ -100,16 +100,18 @@ def run_update(data: Path, log: Callable[[str], None] = print,
                *, embedder=None, workers: int | None = None, harvest_processes: int = 1,
                documents_batch: int = 0,
                documents_seconds: float | None = None,
+               harvest_every: timedelta | None = None,
                checkpoint: Callable[[], None] | None = None) -> dict:
     """The last arguments are for a hosted run (czech-data-agent's deploy/weekly_app.py):
     embedder replaces the local model, workers is how many documents are read at once (default:
     by CPU count), harvest_processes read boards, documents go in batches until
-    documents_seconds have passed, and checkpoint is called after the harvest and after each batch, to save the store so far."""
+    documents_seconds have passed, harvest_every skips a harvest
+    finished more recently (the run was restarted), and checkpoint is called after the harvest and after each batch, to save the store so far."""
     from .documents import process_documents
     from .harvest import harvest
     from .places import locate_boards
 
-    report: dict = {"started": datetime.now(UTC).isoformat(timespec="seconds")}
+    report: dict = {"started": datetime.now(UTC).isoformat(timespec="seconds"), "failed": []}
     store = Store(data / "desky.sqlite")
 
     def step(name: str, fn):
@@ -118,6 +120,7 @@ def run_update(data: Path, log: Callable[[str], None] = print,
             result = fn()
         except Exception as e:  # one failing step must not block the others
             result = {"error": f"{type(e).__name__}: {e}"[:300]}
+            report["failed"].append(name)  # a harvest also counts boards under "error"
         report[name] = result
         report.setdefault("seconds", {})[name] = round(time.perf_counter() - started)
         log(f"{name}: {json.dumps(result, ensure_ascii=False)}")
@@ -143,10 +146,17 @@ def run_update(data: Path, log: Callable[[str], None] = print,
 
         step("discover", lambda: run_discovery(store, data))
     step("locate", lambda: locate_boards(store))
-    step("harvest", lambda: asyncio.run(harvest(
-        store, concurrency=max(16, 8 * harvest_processes), processes=harvest_processes)))
-    if checkpoint:
-        checkpoint()
+    harvested = data / "harvested.txt"
+    if (harvest_every and harvested.exists()
+            and datetime.now(UTC) - datetime.fromisoformat(harvested.read_text()) < harvest_every):
+        step("harvest", lambda: {"skipped": f"finished at {harvested.read_text()}"})
+    else:
+        step("harvest", lambda: asyncio.run(harvest(
+            store, concurrency=max(16, 8 * harvest_processes), processes=harvest_processes)))
+        if "harvest" not in report["failed"]:
+            harvested.write_text(datetime.now(UTC).isoformat(timespec="seconds"))
+        if checkpoint:
+            checkpoint()
 
     def read_documents():
         totals: Counter[str] = Counter()
