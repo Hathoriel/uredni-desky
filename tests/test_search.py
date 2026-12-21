@@ -439,6 +439,29 @@ def test_unread_document_points_to_get_notice(service, monkeypatch):
     assert "hint" not in ref()
 
 
+def test_oversized_notice_is_shortened_in_results(service, tmp_path, monkeypatch):
+    from uredni_desky import server
+
+    long = "Rozpočtové opatření " * 5_000  # 100 000 characters
+    docs = [{"název": {"cs": long if i == 0 else f"Příloha {i}.pdf"},
+             "url": f"https://example.cz/files/rozpocet-{i}.pdf"} for i in range(300)]
+    store = service.store
+    store.upsert_boards([{"id": "velka", "title": "Úřední deska", "publisher": "Obec Velká",
+                          "feed_url": "https://c/1"}])
+    store.sync_board("velka", parse_board(feed(notice(9, **{
+        "název": {"cs": long}, "číslo_jednací": "OV " * 1_000, "dokument": docs}))))
+    Index.build(store, HashEmbedder(), tmp_path / "index")
+    service.__dict__["_index"] = Index.load(tmp_path / "index", HashEmbedder())
+    monkeypatch.setattr(server, "service", lambda: service)
+
+    result = server.search_notices("rozpočtové opatření", limit=1)
+    assert len(result.model_dump_json()) < 20_000
+    [hit] = result.notices
+    assert hit.truncated and hit.documents_total == 300
+    assert len(hit.title) <= 501 and len(hit.documents) < 300
+    assert len(server.get_notice(hit.notice_id, max_chars=1000).documents) == 300
+
+
 def test_get_notice_returns_the_stored_error(service):
     nid, doc = _pending_notice(service, "Záměr prodeje pozemku")
     service.store.save_document(doc, status="failed", error="HTTP 404")

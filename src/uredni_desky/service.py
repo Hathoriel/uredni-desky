@@ -18,6 +18,10 @@ from .places import distance_km, find_place, split_place
 from .store import EXCLUDE_SQL, PERSONAL_DATA_PUBLISHERS, Store
 
 SNIPPET_CHARS = 400
+TITLE_CHARS = 500  # a feed can put a whole document into a title
+FIELD_CHARS = 200  # a reference number, an agenda, a document name
+MAX_AGENDAS = 10
+MAX_DOCUMENTS = 20  # listed per notice in results; get_notice lists them all
 
 
 def read_now_enabled() -> bool:
@@ -47,6 +51,11 @@ class NoticeHit(BaseModel):
     snippet: str | None = Field(None, description="The passage that matched the query")
     distance_km: float | None = None
     removed: bool = False
+    documents_total: int | None = Field(None, exclude_if=lambda v: v is None,
+                                        description="All documents of the notice, when only "
+                                                    "the first are listed: get_notice lists all")
+    truncated: bool = Field(False, exclude_if=lambda v: not v,
+                            description="Some fields were shortened (…); get_notice has more")
 
 
 class NoticeDetail(NoticeHit):
@@ -86,6 +95,13 @@ _READ_CACHE: dict = {}  # document id -> Extracted, for a snapshot that cannot b
 
 def _norm(text: str | None) -> str:
     return strip_diacritics((text or "").casefold())
+
+
+def _cut(text: str | None, limit: int) -> tuple[str | None, bool]:
+    """The text shortened to `limit` characters (and an ellipsis), and whether it was."""
+    if text is None or len(text) <= limit:
+        return text, False
+    return text[:limit] + "…", True
 
 
 def share_budget(lengths: list[int], budget: int) -> list[int]:
@@ -258,7 +274,10 @@ class NoticeService:
     # --- results ----------------------------------------------------------------------------
 
     def _hits(self, ids: list[int], centre: dict | None = None,
-              passages: dict[int, Passage] | None = None) -> list[NoticeHit]:
+              passages: dict[int, Passage] | None = None,
+              all_documents: bool = False) -> list[NoticeHit]:
+        """Fields are shortened so that one feed's oversized notice cannot bloat a list of
+        results; all_documents (get_notice) lists every document instead of the first ones."""
         if not ids:
             return []
         marks = ",".join("?" * len(ids))
@@ -267,11 +286,15 @@ class NoticeService:
             f" b.lon FROM notices n JOIN boards b ON b.id = n.board_id WHERE n.id IN ({marks})",
             ids)}
         docs: dict[int, list[DocumentRef]] = {}
+        cut_names: set[int] = set()
         for d in self.store.db.execute(
                 f"SELECT notice_id, name, url, status FROM documents WHERE notice_id IN ({marks})"
                 " ORDER BY id", ids):
+            name, cut = _cut(d["name"], FIELD_CHARS)
+            if cut:
+                cut_names.add(d["notice_id"])
             docs.setdefault(d["notice_id"], []).append(
-                DocumentRef(name=d["name"], url=d["url"], text_status=d["status"]))
+                DocumentRef(name=name, url=d["url"], text_status=d["status"]))
         hits = []
         for nid in ids:
             r = rows.get(nid)
@@ -286,14 +309,24 @@ class NoticeService:
             dist = None
             if centre and r["lat"] is not None:
                 dist = round(distance_km(centre["lat"], centre["lon"], r["lat"], r["lon"]), 1)
+            title, cut_title = _cut(r["title"], TITLE_CHARS)
+            ref_number, cut_ref = _cut(r["ref_number"], FIELD_CHARS)
+            agendas_all = json.loads(r["agendas"] or "[]")
+            agendas = [_cut(a, FIELD_CHARS) for a in agendas_all[:MAX_AGENDAS]]
+            documents = docs.get(nid, [])
+            total = None
+            if not all_documents and len(documents) > MAX_DOCUMENTS:
+                documents, total = documents[:MAX_DOCUMENTS], len(documents)
+            truncated = (cut_title or cut_ref or len(agendas_all) > MAX_AGENDAS
+                         or any(c for _, c in agendas) or nid in cut_names or total is not None)
             hits.append(NoticeHit(
-                notice_id=nid, title=r["title"],
+                notice_id=nid, title=title,
                 office=r["board_title"] if (r["publisher"] or "").startswith("Ministerstvo sprav")
                 else (r["publisher"] or r["board_title"] or "?"),
                 place=place or None, posted=r["posted"], relevant_until=r["relevant_until"],
-                ref_number=r["ref_number"], agendas=json.loads(r["agendas"] or "[]"),
-                url=r["url"], documents=docs.get(nid, []), snippet=snippet, distance_km=dist,
-                removed=r["removed_at"] is not None,
+                ref_number=ref_number, agendas=[a for a, _ in agendas],
+                url=r["url"], documents=documents, snippet=snippet, distance_km=dist,
+                removed=r["removed_at"] is not None, documents_total=total, truncated=truncated,
             ))
             # never promised for what get_notice does not read: personal notices and courts
             if (read_now_enabled() and not r["personal"]
@@ -404,7 +437,7 @@ class NoticeService:
                offset: int = 0) -> NoticeDetail | None:
         """The notice and the text of its documents, or of one of them (document, from 1)
         starting at a character offset: how a text longer than max_chars is read to its end."""
-        hits = self._hits([notice_id])
+        hits = self._hits([notice_id], all_documents=True)
         if not hits:
             return None
         rows = self.store.db.execute(
