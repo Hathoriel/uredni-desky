@@ -304,9 +304,9 @@ async def test_requests_to_one_server_are_spaced_out(monkeypatch):
 def test_only_a_silent_server_is_worth_another_try():
     import httpx
 
-    from uredni_desky.harvest import _no_answer
+    from uredni_desky.http import no_answer
 
-    assert _no_answer(httpx.ConnectTimeout(""))
-    assert _no_answer(httpx.ConnectError("All connection attempts failed"))
-    assert not _no_answer(httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate"))
-    assert not _no_answer(httpx.ConnectError("[Errno -2] Name or service not known"))
+    assert no_answer(httpx.ConnectTimeout(""))
+    assert no_answer(httpx.ConnectError("All connection attempts failed"))
+    assert not no_answer(httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate"))
+    assert not no_answer(httpx.ConnectError("[Errno -2] Name or service not known"))

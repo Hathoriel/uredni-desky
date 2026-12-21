@@ -9,6 +9,7 @@ servers work with full verification.
 from __future__ import annotations
 
 import asyncio
+import re
 import socket
 import ssl
 from collections.abc import Iterable
@@ -20,9 +21,9 @@ import truststore
 from .sources import USER_AGENT
 
 TIMEOUT = httpx.Timeout(60, connect=20)
-# Seconds between requests to one server. Galileo's hosting (1 600 municipal sites) answered
-# 2 requests a second for as long as we asked, and shut out a client that kept sending more.
-SERVER_INTERVAL = 0.5
+# Seconds between requests to one server. At two a second, the busiest address of Galileo's
+# hosting (380 municipal sites) stopped answering halfway through.
+SERVER_INTERVAL = 1.0
 
 
 class Pace:
@@ -73,3 +74,11 @@ async def servers_of(urls: Iterable[str]) -> dict[str, str]:
 
     hosts = {urlsplit(u).hostname or "" for u in urls}
     return dict(await asyncio.gather(*(one(h) for h in hosts)))
+
+
+def no_answer(e: Exception) -> bool:
+    """The server did not take the connection or did not answer: worth another try later,
+    unlike a bad certificate or a name that does not exist."""
+    if isinstance(e, httpx.ConnectError):
+        return not re.search(r"CERTIFICATE|SSL|Name or service|nodename|No address", str(e))
+    return isinstance(e, httpx.TimeoutException)

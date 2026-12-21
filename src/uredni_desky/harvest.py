@@ -21,7 +21,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from .discover import board_links
-from .http import client, servers_of
+from .http import client, no_answer, servers_of
 from .ofn import Board, NotABoard, parse_board
 from .store import PERSONAL_DATA_PUBLISHERS, Store, now
 from .webboards import (
@@ -340,14 +340,6 @@ async def harvest(
     return dict(total)
 
 
-def _no_answer(e: Exception) -> bool:
-    """The server did not take the connection or did not answer: worth another try later,
-    unlike a bad certificate or a name that does not exist."""
-    if isinstance(e, httpx.ConnectError):
-        return not re.search(r"CERTIFICATE|SSL|Name or service|nodename|No address", str(e))
-    return isinstance(e, httpx.TimeoutException)
-
-
 async def _fetch_all(boards, known: Callable, done: Callable, concurrency: int,
                      per_host: int, servers: dict[str, str]) -> None:
     """Fetch and parse the boards; done(board, status, parsed, error, validators) for each.
@@ -384,7 +376,7 @@ async def _fetch_all(boards, known: Callable, done: Callable, concurrency: int,
                             board["last_modified"] if ok else None)
                     failures[server] = 0
                 except (httpx.HTTPError, OSError) as e:
-                    if _no_answer(e):
+                    if no_answer(e):
                         failures[server] += 1
                         if not last_try:
                             silent.append(board)
@@ -393,7 +385,9 @@ async def _fetch_all(boards, known: Callable, done: Callable, concurrency: int,
                     validators = (None, None)
             done(board, status, parsed, error, validators)
 
-        await asyncio.gather(*(one(b) for b in boards))
+        # boards missed last time go first, before their server may tire of us again
+        await asyncio.gather(*(one(b) for b in sorted(
+            boards, key=lambda b: b["last_status"] != "error")))
         for i, pause in enumerate(RETRY_AFTER, 1):
             if not silent:
                 break

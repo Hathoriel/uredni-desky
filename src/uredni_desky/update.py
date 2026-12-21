@@ -103,8 +103,8 @@ def run_update(data: Path, log: Callable[[str], None] = print,
                checkpoint: Callable[[], None] | None = None) -> dict:
     """The last arguments are for a hosted run (czech-data-agent's deploy/weekly_app.py):
     embedder replaces the local model, workers is how many documents are read at once (default:
-    by CPU count), harvest_processes read boards, documents go in batches until documents_seconds have passed, and checkpoint
-    is called after the harvest and after each batch, to save the store so far."""
+    by CPU count), harvest_processes read boards, documents go in batches until
+    documents_seconds have passed, and checkpoint is called after the harvest and after each batch, to save the store so far."""
     from .documents import process_documents
     from .harvest import harvest
     from .places import locate_boards
@@ -151,10 +151,12 @@ def run_update(data: Path, log: Callable[[str], None] = print,
     def read_documents():
         totals: Counter[str] = Counter()
         started, left = time.monotonic(), documents_limit
+        run_started = datetime.now(UTC).isoformat(timespec="seconds")
         while left > 0:
             size = min(left, documents_batch or left)
             done = asyncio.run(process_documents(store, limit=size, concurrency=48, per_host=3,
-                                                 workers=workers))
+                                                 workers=workers,
+                                                 not_tried_since=run_started))
             totals.update(done)
             left -= size
             if checkpoint:

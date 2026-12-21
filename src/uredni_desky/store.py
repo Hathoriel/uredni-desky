@@ -251,11 +251,13 @@ class Store:
     # --- documents --------------------------------------------------------------------------
 
     def pending_documents(self, limit: int | None = None, include_personal: bool = False,
-                          status: str = "pending") -> list[sqlite3.Row]:
+                          status: str = "pending", not_tried_since: str | None = None
+                          ) -> list[sqlite3.Row]:
         sql = (
             "SELECT d.id, d.url, d.name, n.board_id FROM documents d JOIN notices n"
             " ON n.id = d.notice_id JOIN boards b ON b.id = n.board_id"
             " WHERE d.status=?"
+            + (" AND COALESCE(d.fetched_at, '') < ?" if not_tried_since else "")
             + ("" if include_personal else EXCLUDE_SQL)
             # newest first; a mistyped date far in the future (5201-05-16) does not jump the queue
             # notices already taken down come last: their files often stay online for a while
@@ -265,7 +267,8 @@ class Store:
         )
         if limit:
             sql += f" LIMIT {int(limit)}"
-        return self.db.execute(sql, (status,)).fetchall()
+        return self.db.execute(
+            sql, (status, not_tried_since) if not_tried_since else (status,)).fetchall()
 
     def save_document(self, doc_id: int, **fields) -> None:
         fields["fetched_at"] = now()
