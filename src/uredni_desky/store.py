@@ -161,9 +161,9 @@ class Store:
             )
         return len(rows)
 
-    def detailed_keys(self, board_id: str, retry_days: int = 7) -> set[str]:
+    def detailed_keys(self, board_id: str, retry_days: int = 15) -> set[str]:
         """Notices of a web board whose detail page needs no (more) visits: they have
-        attachments, or a week of tries found none (some notices are plain text)."""
+        attachments, or two weeks of tries found none (some notices are plain text)."""
         return {r[0] for r in self.db.execute(
             "SELECT key FROM notices n WHERE board_id=? AND (EXISTS (SELECT 1 FROM documents d"
             " WHERE d.notice_id=n.id) OR first_seen < strftime('%Y-%m-%dT%H:%M:%S', 'now', ?))",

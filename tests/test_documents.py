@@ -89,12 +89,12 @@ def test_http_error_names_redirect_target():
     assert http_error(httpx.Response(404, request=req), "https://x.cz/a.pdf") == "HTTP 404"
 
 
-def test_transient_failure_stays_pending_for_a_week():
+def test_transient_failure_stays_pending_for_two_weeks():
     status, error = carry_transient(None, "ReadError: ", today=date(2026, 12, 1))
     assert (status, error) == ("pending", "transient since 2026-12-01: ReadError: ")
-    status, error2 = carry_transient(error, "ReadTimeout: ", today=date(2026, 12, 5))
+    status, error2 = carry_transient(error, "ReadTimeout: ", today=date(2026, 12, 15))
     assert (status, error2) == ("pending", "transient since 2026-12-01: ReadTimeout: ")
-    assert carry_transient(error2, "ReadTimeout: ", today=date(2026, 12, 8)) == (
+    assert carry_transient(error2, "ReadTimeout: ", today=date(2026, 12, 16)) == (
         "failed", "ReadTimeout: ")
 
 

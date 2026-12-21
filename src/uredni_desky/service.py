@@ -425,7 +425,7 @@ class NoticeService:
             entry = {"document": number, "name": d["name"], "url": d["url"], "status": d["status"],
                      "pages": d["pages"]}
             if d["error"] and d["status"] not in ("text", "ocr"):
-                entry["error"] = d["error"]  # why the nightly run could not read it
+                entry["error"] = d["error"]  # why the scheduled run could not read it
             text = document_text(d) or ""
             if d["id"] in fresh:
                 got = fresh[d["id"]]
@@ -436,7 +436,7 @@ class NoticeService:
                     entry["error"] = got.error
                 if got.status == "ocr" and got.pages and got.pages > READ_NOW_OCR_PAGES:
                     entry["note"] = (f"scan: only the first {READ_NOW_OCR_PAGES} of {got.pages}"
-                                     " pages read now; the full text comes with the nightly run")
+                                     " pages read now; the full text comes with the weekly run")
             if hint := graphic_hint(entry["status"], text, entry["pages"]):
                 entry["hint"] = hint
             texts.append(entry)
@@ -456,7 +456,7 @@ class NoticeService:
         return NoticeDetail(**hit.model_dump(), document_texts=texts)
 
     def _read_now(self, notice_id: int, rows) -> dict:
-        """Documents the nightly run has not read yet, fetched and read now (a few, in
+        """Documents the scheduled run has not read yet, fetched and read now (a few, in
         parallel). Never for notices addressed to a person or from courts: those are not
         read at all. Kept in the store when it is writable, else in memory."""
         if not read_now_enabled():
@@ -482,7 +482,7 @@ class NoticeService:
                 for d, got in zip(todo, results, strict=True):
                     out[d["id"]] = got
                     if got.status not in ("text", "ocr", "empty"):
-                        continue  # a timeout now is no reason to skip it tonight
+                        continue  # a timeout now is no reason to skip it in the next run
                     partial = got.status == "ocr" and (got.pages or 0) > READ_NOW_OCR_PAGES
                     if self.readonly or partial:
                         _READ_CACHE[d["id"]] = got

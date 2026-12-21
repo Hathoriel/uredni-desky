@@ -332,13 +332,13 @@ def http_error(r: httpx.Response, url: str) -> str:
 TRANSIENT_HTTP = {408, 425, 429, 500, 502, 503, 504, 521, 522, 523, 524}
 TRANSIENT_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
 RETRY_DELAYS = (2.0, 10.0)  # within one run
-RETRY_DAYS = 7  # a document failing transiently stays pending this long, then counts as failed
+RETRY_DAYS = 15  # a document failing transiently stays pending this long (two weekly runs)
 TRANSIENT_PREFIX = "transient since "
 
 
 def carry_transient(previous_error: str | None, error: str, today: date | None = None
                     ) -> tuple[str, str]:
-    """(status, error) for a transient failure: pending again (the next night retries it) until
+    """(status, error) for a transient failure: pending again (the next run retries it) until
     the first such failure is RETRY_DAYS old, then failed for good."""
     today = today or date.today()
     since = today
@@ -362,7 +362,7 @@ def read_now(url: str, name: str | None, ocr_max_pages: int = 3) -> Extracted:
     """One document fetched and read while an agent waits (get_notice on a pending document).
 
     Short timeouts, a smaller size cap and OCR of the first pages only, so one call stays
-    within seconds; the nightly run still reads everything in full.
+    within seconds; the scheduled run still reads everything in full.
     """
     import ssl
 
