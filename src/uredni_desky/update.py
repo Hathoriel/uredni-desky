@@ -97,12 +97,13 @@ def snapshot(data: Path, out: Path) -> int:
 
 def run_update(data: Path, log: Callable[[str], None] = print,
                documents_limit: int = DOCUMENTS_PER_RUN, ocr_limit: int = OCR_PER_RUN,
-               *, embedder=None, workers: int | None = None, documents_batch: int = 0,
+               *, embedder=None, workers: int | None = None, harvest_processes: int = 1,
+               documents_batch: int = 0,
                documents_seconds: float | None = None,
                checkpoint: Callable[[], None] | None = None) -> dict:
     """The last arguments are for a hosted run (czech-data-agent's deploy/weekly_app.py):
     embedder replaces the local model, workers is how many documents are read at once (default:
-    by CPU count), documents go in batches until documents_seconds have passed, and checkpoint
+    by CPU count), harvest_processes read boards, documents go in batches until documents_seconds have passed, and checkpoint
     is called after the harvest and after each batch, to save the store so far."""
     from .documents import process_documents
     from .harvest import harvest
@@ -142,7 +143,8 @@ def run_update(data: Path, log: Callable[[str], None] = print,
 
         step("discover", lambda: run_discovery(store, data))
     step("locate", lambda: locate_boards(store))
-    step("harvest", lambda: asyncio.run(harvest(store)))
+    step("harvest", lambda: asyncio.run(harvest(
+        store, concurrency=max(16, 8 * harvest_processes), processes=harvest_processes)))
     if checkpoint:
         checkpoint()
 

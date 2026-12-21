@@ -187,3 +187,39 @@ async def test_unchanged_feed_is_not_downloaded_again(tmp_path):
     row = store.db.execute("SELECT last_status, etag FROM boards").fetchone()
     assert tuple(row) == ("ok", '"v1"')
     assert store.db.execute("SELECT COUNT(*) FROM notices WHERE removed_at IS NULL").fetchone()[0] == 1
+
+
+async def test_harvest_in_several_processes_gives_the_same_store(tmp_path):
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler
+    from socketserver import TCPServer  # HTTPServer would look up the host name (slow)
+
+    from uredni_desky.harvest import harvest
+
+    class Site(BaseHTTPRequestHandler):
+        def do_GET(self):
+            n = int(self.path.strip("/"))
+            self.send_response(404 if n == 3 else 200)
+            self.end_headers()
+            self.wfile.write(json.dumps(feed(notice(n)), ensure_ascii=False).encode())
+
+        def log_message(self, *args):
+            pass
+
+    sites = [TCPServer(("127.0.0.1", 0), Site) for _ in range(6)]  # by port: several shards
+    for site in sites:
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+    boards = [{"id": f"b{n}", "feed_url": f"http://127.0.0.1:{s.server_address[1]}/{n}"}
+              for n, s in enumerate(sites)]
+    totals, rows = [], []
+    for processes in (1, 3):
+        store = Store(tmp_path / f"{processes}.sqlite")
+        store.upsert_boards(boards)
+        totals.append(await harvest(store, processes=processes))
+        rows.append([tuple(r) for r in store.db.execute(
+            "SELECT board_id, title FROM notices ORDER BY 1")])
+    for site in sites:
+        site.shutdown()
+    assert totals[0] == totals[1] and totals[0]["ok"] == 5 and totals[0]["http_404"] == 1
+    assert rows[0] == rows[1] and len(rows[0]) == 5

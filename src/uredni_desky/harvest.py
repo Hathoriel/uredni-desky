@@ -9,7 +9,10 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import multiprocessing
+import queue
 import re
+import zlib
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
@@ -258,6 +261,7 @@ async def harvest(
     only: set[str] | None = None,
     include_personal: bool = False,
     progress: Callable[[str, str, dict | None], None] | None = None,
+    processes: int = 1,
 ) -> dict:
     week_ago = (datetime.now(UTC) - timedelta(days=7)).isoformat(timespec="seconds")
     boards = [b for b in store.boards() if (only is None or b["id"] in only)
@@ -267,9 +271,73 @@ async def harvest(
                        and b["last_status"] == "not_a_board"
                        and (b["last_fetch_at"] or "") > week_ago)]
     total = defaultdict(int)
+    seen_at = now()
+
+    def save(board, status: str, parsed: Board | None, error: str | None, validators) -> None:
+        total[status] += 1
+        counts = None
+        if status == "unchanged":
+            store.record_unchanged(board["id"])
+        elif parsed is not None:
+            if board["format"] != "ofn":
+                parsed = dataclasses.replace(
+                    parsed, notices=settle_web_notices(store, board, parsed.notices))
+            counts = store.sync_board(board["id"], parsed, seen_at)
+            if board["format"] != "ofn":
+                counts["misread"] = drop_misread(store, board["id"], seen_at)
+                counts["removed"] -= counts["misread"]
+            store.record_validators(board["id"], *validators)
+            for k, v in counts.items():
+                total[k] += v
+        else:
+            store.record_failure(board["id"], status, error)
+        if progress:
+            progress(board["id"], status, counts)
+
+    def known(board) -> set[str]:
+        return store.detailed_keys(board["id"]) if board["format"] != "ofn" else set()
+
+    if processes <= 1:
+        await _fetch_all(boards, known, save, concurrency, per_host)
+        return dict(total)
+
+    # Reading pages keeps one core busy, and a busy event loop times out on connections that
+    # were fine. So several processes fetch and parse; only this one writes to the store.
+    by_id = {b["id"]: b for b in boards}
+    shards: list[list[tuple[dict, set[str]]]] = [[] for _ in range(processes)]
+    for b in boards:  # one site stays in one process: per_host holds for it
+        host = urlsplit(b["feed_url"]).netloc
+        shards[zlib.crc32(host.encode()) % processes].append((dict(b), known(b)))
+    context = multiprocessing.get_context("spawn")
+    results = context.Queue(maxsize=200)
+    workers = [context.Process(target=_fetch_shard, daemon=True,
+                               args=(shard, results, max(1, concurrency // processes), per_host))
+               for shard in shards]
+    for w in workers:
+        w.start()
+    running = len(workers)
+    while running:
+        try:
+            result = await asyncio.to_thread(results.get, True, 60)
+        except queue.Empty:
+            if any(w.exitcode for w in workers):
+                raise RuntimeError("a fetching process died") from None
+            continue
+        if result is None:
+            running -= 1
+        else:
+            board_id, *rest = result
+            save(by_id[board_id], *rest)
+    for w in workers:
+        w.join()
+    return dict(total)
+
+
+async def _fetch_all(boards, known: Callable, done: Callable, concurrency: int,
+                     per_host: int) -> None:
+    """Fetch and parse the boards; done(board, status, parsed, error, validators) for each."""
     hosts: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(per_host))
     overall = asyncio.Semaphore(concurrency)
-    seen_at = now()
     async with client(concurrency * 2) as http:
 
         async def one(board) -> None:
@@ -282,8 +350,8 @@ async def harvest(
                     if board["format"] != "ofn":
                         validators = (None, None)
                         status, parsed, error = await fetch_web_board(
-                            http, board["format"], board["feed_url"],
-                            store.detailed_keys(board["id"]), board["page_url"])
+                            http, board["format"], board["feed_url"], known(board),
+                            board["page_url"])
                     else:
                         status, parsed, error, validators = await fetch_board(
                             http, board["feed_url"], board["etag"] if ok else None,
@@ -291,25 +359,19 @@ async def harvest(
                 except (httpx.HTTPError, OSError) as e:
                     status, parsed, error = "error", None, f"{type(e).__name__}: {e}"[:300]
                     validators = (None, None)
-            total[status] += 1
-            counts = None
-            if status == "unchanged":
-                store.record_unchanged(board["id"])
-            elif parsed is not None:
-                if board["format"] != "ofn":
-                    parsed = dataclasses.replace(
-                        parsed, notices=settle_web_notices(store, board, parsed.notices))
-                counts = store.sync_board(board["id"], parsed, seen_at)
-                if board["format"] != "ofn":
-                    counts["misread"] = drop_misread(store, board["id"], seen_at)
-                    counts["removed"] -= counts["misread"]
-                store.record_validators(board["id"], *validators)
-                for k, v in counts.items():
-                    total[k] += v
-            else:
-                store.record_failure(board["id"], status, error)
-            if progress:
-                progress(board["id"], status, counts)
+            done(board, status, parsed, error, validators)
 
         await asyncio.gather(*(one(b) for b in boards))
-    return dict(total)
+
+
+def _fetch_shard(shard: list[tuple[dict, set[str]]], results, concurrency: int,
+                 per_host: int) -> None:
+    """In a process of its own: fetch some boards, send what they hold to harvest()."""
+    known = {board["id"]: keys for board, keys in shard}
+
+    def done(board, *result) -> None:
+        results.put((board["id"], *result))
+
+    asyncio.run(_fetch_all([board for board, _ in shard], lambda b: known[b["id"]], done,
+                           concurrency, per_host))
+    results.put(None)

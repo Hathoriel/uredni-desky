@@ -183,7 +183,7 @@ def test_update_reads_documents_in_batches_and_saves_after_each(service, tmp_pat
     for name in ("nkod.trig", "discovered.json"):  # fresh: no download, no discovery
         (tmp_path / name).write_text("{}")
 
-    async def nothing(store):
+    async def nothing(store, **_):
         return {}
 
     pending = [5]
