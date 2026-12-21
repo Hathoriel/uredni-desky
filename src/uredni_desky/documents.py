@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .http import client
+from .http import client, sync_client
 from .store import Store
 
 MAX_BYTES = 40_000_000
@@ -371,19 +371,10 @@ def read_now(url: str, name: str | None, ocr_max_pages: int = 3) -> Extracted:
     Short timeouts, a smaller size cap and OCR of the first pages only, so one call stays
     within seconds; the nightly run still reads everything in full.
     """
-    import ssl
-
-    import truststore
-
-    from .sources import USER_AGENT
-
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "doc"
         try:
-            with httpx.Client(follow_redirects=True, timeout=READ_NOW_TIMEOUT,
-                              headers={"user-agent": USER_AGENT},
-                              verify=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)) as http, \
-                    http.stream("GET", url) as r:
+            with sync_client(READ_NOW_TIMEOUT) as http, http.stream("GET", url) as r:
                 if r.status_code >= 400:
                     return Extracted("failed", error=http_error(r, url))
                 size = 0
