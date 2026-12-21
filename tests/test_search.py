@@ -305,6 +305,15 @@ async def test_the_context_is_not_an_argument_agents_see():
     assert "ctx" not in tool.input_schema["properties"]
 
 
+def test_instructions_say_courts_and_prosecutors_are_not_searched():
+    from uredni_desky import server
+
+    text = server.INSTRUCTIONS
+    assert "courts and prosecutors" in text
+    assert "are not searched" in text
+    assert "personal data" in text
+
+
 def _pending_notice(svc, title):
     return svc.store.db.execute("SELECT n.id, d.id FROM notices n JOIN documents d"
                                 " ON d.notice_id = n.id WHERE n.title=?", (title,)).fetchone()
