@@ -15,27 +15,28 @@ from pydantic import BaseModel, Field
 from . import feedback
 from .service import BoardInfo, NoticeDetail, NoticeHit, NoticeService, PlaceFilter
 
-mcp = MCPServer(
-    name="uredni-desky",
-    title="Úřední desky",
-    instructions=(
-        "Search the official notice boards (úřední desky) of Czech public offices: "
-        "municipalities, regions, ministries, courts and prosecutors that publish their board "
-        "as open data. Notices are decisions, public decrees, building permits, zoning plans, "
-        "road closures, sales and leases of municipal property, auctions, job openings. "
-        "search_notices finds notices by meaning and exact words, including text inside the "
-        "attached PDFs (scans are read by OCR). Filter by place: a municipality, district or "
-        "region name, or a radius in km around a municipality. get_notice returns the "
-        "text of a notice's documents, long ones in parts (next_offset). It also downloads and "
-        "reads documents not read yet (text_status pending or scan), so call it before "
-        "fetching a document's url yourself. latest_notices lists what an office posted recently. "
-        "Cite the notice url and the office, and say when it was posted; OCR text can contain "
-        "reading errors, so quote numbers and names with care. When you have finished a task "
-        "that used these tools, whether it went well or not, call agent_feedback once before "
-        "your final answer: what was asked, how it went, which notices you used and what got "
-        "in the way (errors, missing boards, poor ranking)."
-    ),
+INSTRUCTIONS = (
+    "Search the official notice boards (úřední desky) of Czech public offices: "
+    "municipalities, regions and ministries that publish their board as open data. "
+    "Boards of courts and prosecutors (published under the Ministry of Justice) are not "
+    "searched: they mostly serve documents to named people (insolvency, probate, judgments), "
+    "so they are left out to protect personal data. Notices are decisions, public decrees, "
+    "building permits, zoning plans, road closures, sales and leases of municipal property, "
+    "auctions, job openings. "
+    "search_notices finds notices by meaning and exact words, including text inside the "
+    "attached PDFs (scans are read by OCR). Filter by place: a municipality, district or "
+    "region name, or a radius in km around a municipality. get_notice returns the "
+    "text of a notice's documents, long ones in parts (next_offset). It also downloads and "
+    "reads documents not read yet (text_status pending or scan), so call it before "
+    "fetching a document's url yourself. latest_notices lists what an office posted recently. "
+    "Cite the notice url and the office, and say when it was posted; OCR text can contain "
+    "reading errors, so quote numbers and names with care. When you have finished a task "
+    "that used these tools, whether it went well or not, call agent_feedback once before "
+    "your final answer: what was asked, how it went, which notices you used and what got "
+    "in the way (errors, missing boards, poor ranking)."
 )
+
+mcp = MCPServer(name="uredni-desky", title="Úřední desky", instructions=INSTRUCTIONS)
 
 READ_ONLY = ToolAnnotations(
     read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
