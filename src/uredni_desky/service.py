@@ -402,7 +402,8 @@ class NoticeService:
 
         Some boards keep items "permanently" (valid until 2222), so a 2016 notice can match as
         well as last week's. Relevance still dominates: a notice's score is multiplied by a
-        weight that falls from 1 (posted today) to 0.6 (a year old) and stays there.
+        weight that falls from 1 (posted today) to 0.6 (a year old) and stays there. The
+        weighted scores are returned, so _prefer_near multiplies its weight into them.
         """
         if not ranked:
             return ranked
@@ -418,7 +419,9 @@ class NoticeService:
                 return RECENCY_FLOOR
             return 1 - (1 - RECENCY_FLOOR) * min(max(age, 0), 365) / 365
 
-        return sorted(ranked, key=lambda r: -r[1] * weight(r[0]))
+        # the weighted score is kept, so later weights (distance) multiply it
+        return sorted(((nid, score * weight(nid), p) for nid, score, p in ranked),
+                      key=lambda r: -r[1])
 
     def latest(self, *, place: str | None = None, radius_km: float | None = None,
                days: int = 14, limit: int = 30) -> tuple[list[NoticeHit], PlaceFilter | None]:

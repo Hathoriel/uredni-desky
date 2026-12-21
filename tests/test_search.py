@@ -267,6 +267,31 @@ def test_nearer_offices_win_among_similar_matches():
     assert [r[0] for r in svc._prefer_near(ranked, centre, 20)] == [1, 2]
 
 
+def test_radius_search_keeps_the_preference_for_recent_notices():
+    import sqlite3
+    from datetime import date, timedelta
+    from types import SimpleNamespace
+
+    from uredni_desky.service import PlaceFilter
+
+    svc = object.__new__(NoticeService)
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE notices (id INTEGER PRIMARY KEY, posted TEXT)")
+    db.executemany("INSERT INTO notices VALUES (?, ?)", [
+        (1, (date.today() - timedelta(days=800)).isoformat()),  # old, slightly better match
+        (2, date.today().isoformat())])
+    svc.store = SimpleNamespace(db=db)
+    svc.__dict__["_index"] = SimpleNamespace(
+        search=lambda query, limit, allowed: [(1, 1.0, None), (2, 0.9, None)])
+    centre = {"lat": 49.95, "lon": 15.8}
+    svc.boards_for_place = lambda place, radius_km: (
+        {"a", "b"}, PlaceFilter(name=place, matched_boards=2, centre=centre, radius_km=radius_km))
+    svc._notice_ids = lambda board_ids, posted_after, include_removed: {1, 2}
+    svc._offices = lambda ids: {1: ("a", 49.9, 15.8), 2: ("b", 49.9, 15.8)}
+    svc._hits = lambda ids, centre, passages=None: ids
+    assert svc.search("stavební povolení", place="Obec", radius_km=20)[0] == [2, 1]
+
+
 def test_agent_feedback_appends_a_line(tmp_path, monkeypatch):
     from uredni_desky import feedback, server
 
