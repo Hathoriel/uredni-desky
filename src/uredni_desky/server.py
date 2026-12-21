@@ -7,7 +7,7 @@ from functools import cache
 from pathlib import Path
 from typing import Annotated, Literal
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
@@ -175,12 +175,14 @@ def agent_feedback(
                     "missing board, unreadable documents...")] = None,
     suggestion: Annotated[str | None, Field(
         description="A tool, filter or source that would have helped.")] = None,
+    ctx: Context | None = None,
 ) -> FeedbackReceipt:
     """Report how a task went, once at the end of every task that used these tools, before
     the final answer. Honest negative feedback is the most useful kind."""
     return FeedbackReceipt(recorded=feedback.record(DATA, {
         "task": task, "outcome": outcome, "rating": rating, "notices_used": notices_used[:50],
-        "problems": problems, "suggestion": suggestion}))
+        "problems": problems, "suggestion": suggestion,
+        "client": feedback.client_name(ctx), "code": feedback.code_version()}))
 
 
 def http_app():
