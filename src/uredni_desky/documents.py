@@ -332,7 +332,7 @@ def http_error(r: httpx.Response, url: str) -> str:
 TRANSIENT_HTTP = {408, 425, 429, 500, 502, 503, 504, 521, 522, 523, 524}
 TRANSIENT_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
 RETRY_DELAYS = (2.0, 10.0)  # within one run
-PER_SERVER = 3  # downloads at once from one hosting network (servers_of)
+PER_SERVER = 3  # downloads at once from one server address (servers_of)
 RETRY_DAYS = 15  # a document failing transiently stays pending this long (two weekly runs)
 TRANSIENT_PREFIX = "transient since "
 

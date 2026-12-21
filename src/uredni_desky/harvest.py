@@ -44,7 +44,7 @@ from .webboards import (
 )
 
 MAX_FEED_BYTES = 50_000_000
-PER_SERVER = 3  # boards read at once from one hosting network
+PER_SERVER = 3  # boards read at once from one server address
 GIVE_UP_AFTER = 8  # timeouts in a row: leave the server alone for this round
 RETRY_AFTER = 300.0  # seconds before boards that did not answer get a second try
 _BOARD_HOST = re.compile(r"^(ud|ude|deska|edeska|e-deska|urednideska|uredni-deska)[.-]|"

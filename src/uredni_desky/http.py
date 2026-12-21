@@ -9,7 +9,6 @@ servers work with full verification.
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import socket
 import ssl
 from collections.abc import Iterable
@@ -55,7 +54,7 @@ def client(max_connections: int = 32, servers: dict[str, str] | None = None
 
 
 async def servers_of(urls: Iterable[str]) -> dict[str, str]:
-    """host -> the server group it runs on (its /24 network; the host itself if unknown).
+    """host -> the address of the server it runs on (the host itself if unknown).
 
     One company hosts hundreds of municipal sites on a few addresses and stops answering a
     client that opens many connections at once (Galileo's 88.86.102.x), so a limit per host
@@ -68,8 +67,7 @@ async def servers_of(urls: Iterable[str]) -> dict[str, str]:
             try:
                 info = await loop.getaddrinfo(host, 443, family=socket.AF_INET,
                                               type=socket.SOCK_STREAM)
-                network = ipaddress.ip_network(f"{info[0][4][0]}/24", strict=False)
-                return host, str(network)
+                return host, info[0][4][0]
             except (OSError, UnicodeError, ValueError, IndexError):
                 return host, host
 
