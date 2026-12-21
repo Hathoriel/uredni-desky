@@ -497,7 +497,11 @@ class NoticeService:
         read at all. Kept in the store when it is writable, else in memory."""
         if not read_now_enabled():
             return {}
-        waiting = [d for d in rows if d["status"] in UNREAD][:READ_NOW_DOCS]
+        from .documents import permanent_failure
+
+        # a failed document is tried again unless the failure was for good (e.g. HTTP 404)
+        waiting = [d for d in rows if d["status"] in UNREAD or (
+            d["status"] == "failed" and not permanent_failure(d["error"]))][:READ_NOW_DOCS]
         if not waiting:
             return {}
         allowed = self.store.db.execute(
