@@ -421,6 +421,30 @@ def test_get_notice_says_why_reading_now_failed(service, monkeypatch):
                                     (doc,)).fetchone()[0] == "pending"
 
 
+def test_get_notice_tries_a_failed_document_again_unless_it_is_gone(service, monkeypatch):
+    from uredni_desky import documents
+    from uredni_desky.documents import Extracted
+
+    monkeypatch.setenv("UREDNI_DESKY_READ_NOW", "1")
+    calls = []
+    monkeypatch.setattr(documents, "read_now",
+                        lambda url, name, pages: calls.append(url) or Extracted("text", "Kupní cena 500 Kč", 1))
+    nid, doc = _pending_notice(service, "Záměr prodeje pozemku")
+    with service.store.db:
+        service.store.db.execute("UPDATE documents SET status='failed', error='HTTP 404' WHERE id=?",
+                                 (doc,))
+    assert service.notice(nid).document_texts[0]["status"] == "failed"
+    assert not calls  # a missing file stays missing
+    with service.store.db:
+        service.store.db.execute("UPDATE documents SET error='ReadTimeout: timed out' WHERE id=?",
+                                 (doc,))
+    entry = service.notice(nid).document_texts[0]
+    assert entry["text"] == "Kupní cena 500 Kč" and entry["status"] == "text"
+    assert len(calls) == 1
+    assert service.store.db.execute("SELECT status FROM documents WHERE id=?",
+                                    (doc,)).fetchone()[0] == "text"
+
+
 def test_unread_document_points_to_get_notice(service, monkeypatch):
     nid, doc = _pending_notice(service, "Záměr prodeje pozemku")
 
