@@ -19,7 +19,7 @@ import subprocess
 import tempfile
 import unicodedata
 import zipfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .http import client, sync_client
+from .http import client, no_answer, servers_of, sync_client
 from .store import Store
 
 MAX_BYTES = 40_000_000
@@ -332,13 +332,15 @@ def http_error(r: httpx.Response, url: str) -> str:
 TRANSIENT_HTTP = {408, 425, 429, 500, 502, 503, 504, 521, 522, 523, 524}
 TRANSIENT_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
 RETRY_DELAYS = (2.0, 10.0)  # within one run
-RETRY_DAYS = 7  # a document failing transiently stays pending this long, then counts as failed
+PER_SERVER = 3  # downloads at once from one server address (servers_of)
+GIVE_UP_AFTER = 4  # failed connections in a row: the server's other documents wait for the next run
+RETRY_DAYS = 15  # a document failing transiently stays pending this long (two weekly runs)
 TRANSIENT_PREFIX = "transient since "
 
 
 def carry_transient(previous_error: str | None, error: str, today: date | None = None
                     ) -> tuple[str, str]:
-    """(status, error) for a transient failure: pending again (the next night retries it) until
+    """(status, error) for a transient failure: pending again (the next run retries it) until
     the first such failure is RETRY_DAYS old, then failed for good."""
     today = today or date.today()
     since = today
@@ -370,7 +372,7 @@ def read_now(url: str, name: str | None, ocr_max_pages: int = 3) -> Extracted:
     """One document fetched and read while an agent waits (get_notice on a pending document).
 
     Short timeouts, a smaller size cap and OCR of the first pages only, so one call stays
-    within seconds; the nightly run still reads everything in full.
+    within seconds; the scheduled run still reads everything in full.
     """
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "doc"
@@ -404,12 +406,15 @@ async def process_documents(
     ocr: bool = True,
     include_personal: bool = False,
     ocr_pass: bool = False,
+    not_tried_since: str | None = None,
     progress: Callable[[int, str], None] | None = None,
 ) -> dict:
     """First pass (ocr=False): every pending document, scans only marked. OCR pass
-    (ocr_pass=True): fetch the marked scans again and read them with Tesseract."""
+    (ocr_pass=True): fetch the marked scans again and read them with Tesseract.
+    not_tried_since leaves out documents tried after that time (an earlier batch of the run)."""
     docs = store.pending_documents(limit, include_personal,
-                                   status="scan" if ocr_pass else "pending")
+                                   status="scan" if ocr_pass else "pending",
+                                   not_tried_since=not_tried_since)
     previous: dict[int, str] = {}
     ids = [d["id"] for d in docs]
     for start in range(0, len(ids), 500):
@@ -420,9 +425,12 @@ async def process_documents(
     ocr = ocr or ocr_pass
     totals: dict[str, int] = defaultdict(int)
     hosts: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(per_host))
+    servers = await servers_of(d["url"] for d in docs)
+    per_server: dict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(PER_SERVER))
+    failures: Counter[str] = Counter()  # in a row, per server
     overall = asyncio.Semaphore(concurrency)
     cpu = asyncio.Semaphore(workers or max(2, (os.cpu_count() or 4) - 1))
-    async with client(concurrency * 2) as http:
+    async with client(concurrency * 2, servers) as http:
 
         async def fetch(url: str, path: Path) -> tuple[int, str | None]:
             async with http.stream("GET", url) as r:
@@ -439,16 +447,22 @@ async def process_documents(
                 return size, r.headers.get("content-type")
 
         async def one(doc) -> None:
-            host = urlsplit(doc["url"]).netloc
+            url = urlsplit(doc["url"])
+            host, server = url.netloc, servers.get(url.hostname or "", url.netloc)
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "doc"
                 try:
                     for delay in (*RETRY_DELAYS, None):
                         try:
-                            async with hosts[host], overall:
+                            async with hosts[host], per_server[server], overall:
+                                if failures[server] >= GIVE_UP_AFTER:
+                                    return _save(doc["id"], "scan" if ocr_pass else "pending")
                                 size, content_type = await fetch(doc["url"], path)
+                            failures[server] = 0
                             break
-                        except (_Transient, *TRANSIENT_ERRORS):
+                        except (_Transient, *TRANSIENT_ERRORS) as e:
+                            if no_answer(e):
+                                failures[server] += 1
                             if delay is None:
                                 raise
                             await asyncio.sleep(delay)

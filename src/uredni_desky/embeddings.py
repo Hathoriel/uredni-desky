@@ -69,6 +69,11 @@ class CachedEmbedder:
         # The HTTP server calls tools from worker threads: share one connection, one at a time.
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._lock = threading.Lock()
+        # It is only a cache: a lost last write costs a repeated embedding, an fsync per batch
+        # costs more than embedding on a GPU.
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA synchronous=OFF")
+        self._db.execute("PRAGMA cache_size=-500000")  # 500 MB: hashes land all over the table
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS vectors (model TEXT, kind TEXT, hash TEXT, vector BLOB,"
             " PRIMARY KEY (model, kind, hash))"

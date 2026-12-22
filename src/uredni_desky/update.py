@@ -13,6 +13,7 @@ import json
 import shutil
 import time
 import zlib
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -95,12 +96,22 @@ def snapshot(data: Path, out: Path) -> int:
 
 
 def run_update(data: Path, log: Callable[[str], None] = print,
-               documents_limit: int = DOCUMENTS_PER_RUN, ocr_limit: int = OCR_PER_RUN) -> dict:
+               documents_limit: int = DOCUMENTS_PER_RUN, ocr_limit: int = OCR_PER_RUN,
+               *, embedder=None, workers: int | None = None, harvest_processes: int = 1,
+               documents_batch: int = 0,
+               documents_seconds: float | None = None,
+               harvest_every: timedelta | None = None,
+               checkpoint: Callable[[], None] | None = None) -> dict:
+    """The last arguments are for a hosted run (czech-data-agent's deploy/weekly_app.py):
+    embedder replaces the local model, workers is how many documents are read at once (default:
+    by CPU count), harvest_processes read boards, documents go in batches until
+    documents_seconds have passed, harvest_every skips a harvest
+    finished more recently (the run was restarted), and checkpoint is called after the harvest and after each batch, to save the store so far."""
     from .documents import process_documents
     from .harvest import harvest
     from .places import locate_boards
 
-    report: dict = {"started": datetime.now(UTC).isoformat(timespec="seconds")}
+    report: dict = {"started": datetime.now(UTC).isoformat(timespec="seconds"), "failed": []}
     store = Store(data / "desky.sqlite")
 
     def step(name: str, fn):
@@ -109,6 +120,7 @@ def run_update(data: Path, log: Callable[[str], None] = print,
             result = fn()
         except Exception as e:  # one failing step must not block the others
             result = {"error": f"{type(e).__name__}: {e}"[:300]}
+            report["failed"].append(name)  # a harvest also counts boards under "error"
         report[name] = result
         report.setdefault("seconds", {})[name] = round(time.perf_counter() - started)
         log(f"{name}: {json.dumps(result, ensure_ascii=False)}")
@@ -134,22 +146,54 @@ def run_update(data: Path, log: Callable[[str], None] = print,
 
         step("discover", lambda: run_discovery(store, data))
     step("locate", lambda: locate_boards(store))
-    step("harvest", lambda: asyncio.run(harvest(store)))
-    step("documents", lambda: asyncio.run(process_documents(store, limit=documents_limit,
-                                                            concurrency=48, per_host=3)))
-    step("ocr", lambda: asyncio.run(process_documents(store, limit=ocr_limit, ocr_pass=True))
-         if ocr_limit else {})
+    harvested = data / "harvested.txt"
+    if (harvest_every and harvested.exists()
+            and datetime.now(UTC) - datetime.fromisoformat(harvested.read_text()) < harvest_every):
+        step("harvest", lambda: {"skipped": f"finished at {harvested.read_text()}"})
+    else:
+        step("harvest", lambda: asyncio.run(harvest(
+            store, concurrency=max(16, 8 * harvest_processes), processes=harvest_processes)))
+        if "harvest" not in report["failed"]:
+            harvested.write_text(datetime.now(UTC).isoformat(timespec="seconds"))
+        if checkpoint:
+            checkpoint()
+
+    def read_documents():
+        totals: Counter[str] = Counter()
+        started, left = time.monotonic(), documents_limit
+        run_started = datetime.now(UTC).isoformat(timespec="seconds")
+        while left > 0:
+            size = min(left, documents_batch or left)
+            done = asyncio.run(process_documents(store, limit=size, concurrency=48, per_host=3,
+                                                 workers=workers,
+                                                 not_tried_since=run_started))
+            totals.update(done)
+            left -= size
+            if checkpoint:
+                checkpoint()
+            if sum(done.values()) < size:
+                break
+            if documents_seconds and time.monotonic() - started > documents_seconds:
+                totals["out_of_time"] = 1
+                break
+        return dict(totals)
+
+    step("documents", read_documents)
+    step("ocr", lambda: asyncio.run(process_documents(store, limit=ocr_limit, ocr_pass=True,
+                                                      workers=workers)) if ocr_limit else {})
     step("archive", lambda: {"documents": archive_removed(store)})
 
     def index():
         from .embeddings import CachedEmbedder, SentenceTransformerEmbedder
 
-        embedder = CachedEmbedder(SentenceTransformerEmbedder(), data / "embeddings.sqlite")
-        return build_index(store, data, embedder)
+        cached = CachedEmbedder(embedder or SentenceTransformerEmbedder(),
+                                data / "embeddings.sqlite")
+        return build_index(store, data, cached)
 
     step("index", index)
     report["stats"] = store.stats()
     report["finished"] = datetime.now(UTC).isoformat(timespec="seconds")
     with (data / "update.log.jsonl").open("a") as f:
         f.write(json.dumps(report, ensure_ascii=False) + "\n")
+    store.close()
     return report

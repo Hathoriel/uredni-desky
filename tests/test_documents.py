@@ -95,12 +95,12 @@ def test_http_error_names_redirect_target():
     assert http_error(httpx.Response(404, request=req), "https://x.cz/a.pdf") == "HTTP 404"
 
 
-def test_transient_failure_stays_pending_for_a_week():
+def test_transient_failure_stays_pending_for_two_weeks():
     status, error = carry_transient(None, "ReadError: ", today=date(2026, 12, 1))
     assert (status, error) == ("pending", "transient since 2026-12-01: ReadError: ")
-    status, error2 = carry_transient(error, "ReadTimeout: ", today=date(2026, 12, 5))
+    status, error2 = carry_transient(error, "ReadTimeout: ", today=date(2026, 12, 15))
     assert (status, error2) == ("pending", "transient since 2026-12-01: ReadTimeout: ")
-    assert carry_transient(error2, "ReadTimeout: ", today=date(2026, 12, 8)) == (
+    assert carry_transient(error2, "ReadTimeout: ", today=date(2026, 12, 16)) == (
         "failed", "ReadTimeout: ")
 
 
@@ -156,6 +156,23 @@ def test_windows_1250_text_is_decoded(tmp_path):
     path = tmp_path / "doc"
     path.write_bytes("Oznámení o zveřejnění § 39".encode("cp1250"))
     assert extract(path, ".txt").text == "Oznámení o zveřejnění § 39"
+
+
+async def test_a_silent_server_is_left_alone_and_its_documents_wait(tmp_path, monkeypatch):
+    monkeypatch.setattr(documents, "RETRY_DELAYS", (0, 0))
+    store = Store(tmp_path / "t.sqlite")
+    store.upsert_boards([{"id": "b1", "feed_url": "https://example.cz/opendata"}])
+    store.sync_board("b1", parse_board(feed(*(notice(n) for n in range(1, 31)))))
+    waiting = len(store.pending_documents())
+    assert waiting >= 20
+    with respx.mock:
+        route = respx.route().mock(side_effect=httpx.ConnectTimeout(""))
+        totals = await process_documents(store)
+    assert totals == {"pending": waiting}
+    assert route.call_count <= documents.GIVE_UP_AFTER + documents.PER_SERVER
+    # the next run tries them again, a later batch of the same run does not
+    assert len(store.pending_documents()) == waiting
+    assert store.pending_documents(not_tried_since="2026-01-01T00:00:00+00:00") == []
 
 
 ISSUERS_URL = "http://ca.example.cz/intermediate.cer"

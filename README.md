@@ -124,8 +124,9 @@ new and removed notices, new attachments (newest first), OCR of up to 300 scans,
 text of notices taken down more than 30 days ago, and a new index built next to the live one
 and swapped in; a running server picks it up on its next query. Runs hold a lock, so a long
 run is never overlapped; a summary of each run is appended to `data/update.log.jsonl`.
-On macOS it can run from launchd once a day (`StartCalendarInterval`, `WorkingDirectory` set
-to the repository).
+The hosted server's data is updated every Sunday on Modal
+([`deploy/weekly_app.py`](https://github.com/Hathoriel/czech-data-agent/blob/main/deploy/weekly_app.py)
+in czech-data-agent); for your own copy, run it from cron or launchd.
 
 Sizes (December 2026, ~340 boards, ~66 000 current notices, ~69 000 attachments):
 

@@ -140,13 +140,15 @@ class Index:
         db.execute("VACUUM")
         db.close()
         texts = [t for _, _, t in headers]
-        vectors: list[list[float]] = []
+        # float16 from the start: 400 000 vectors kept as Python lists take over 12 GB.
+        parts: list[np.ndarray] = []
         step = 512
         for start in range(0, len(texts), step):
-            vectors.extend(embedder.embed_documents(texts[start : start + step]))
+            parts.append(np.asarray(embedder.embed_documents(texts[start : start + step]),
+                                    dtype=np.float16))
             if progress:
                 progress(min(start + step, len(texts)), len(texts))
-        matrix = np.asarray(vectors, dtype=np.float16).reshape(len(texts), -1)
+        matrix = np.concatenate(parts) if parts else np.empty((0, 0), dtype=np.float16)
         np.save(path / "vectors.npy", matrix)
         np.save(path / "dense.npy", np.asarray([(pid, nid) for pid, nid, _ in headers],
                                                dtype=np.int64).reshape(-1, 2))

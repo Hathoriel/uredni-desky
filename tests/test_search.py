@@ -177,6 +177,69 @@ def test_old_removed_notices_are_archived_and_stay_searchable(service, tmp_path)
     assert detail.document_texts[0]["text"].startswith("Objízdná trasa")  # from the archive
 
 
+def test_update_reads_documents_in_batches_and_saves_after_each(service, tmp_path, monkeypatch):
+    from uredni_desky import documents, harvest, places, update
+
+    for name in ("nkod.trig", "discovered.json"):  # fresh: no download, no discovery
+        (tmp_path / name).write_text("{}")
+
+    async def nothing(store, **_):
+        return {}
+
+    pending = [5]
+    sizes = []
+
+    async def read(store, *, limit, workers, ocr_pass=False, **_):
+        assert workers == 2
+        done = 0 if ocr_pass else min(limit, pending[0])
+        pending[0] -= done
+        sizes.append(done)
+        return {"text": done}
+
+    monkeypatch.setattr(places, "locate_boards", lambda store: {})
+    monkeypatch.setattr(harvest, "harvest", nothing)
+    monkeypatch.setattr(documents, "process_documents", read)
+    saved = []
+    data = tmp_path / "data"
+    data.mkdir()
+    for name in ("nkod.trig", "discovered.json"):
+        (tmp_path / name).rename(data / name)
+    report = update.run_update(data, lambda line: None, documents_limit=100, ocr_limit=1,
+                               embedder=HashEmbedder(), workers=2, documents_batch=2,
+                               checkpoint=lambda: saved.append(1))
+    assert sizes == [2, 2, 1, 0] and report["documents"] == {"text": 5}
+    assert len(saved) == 4  # after the harvest and after each batch
+    assert report["failed"] == []
+
+
+def test_restarted_update_does_not_harvest_again(service, tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    from uredni_desky import harvest, places, update
+
+    for name in ("nkod.trig", "discovered.json"):
+        (tmp_path / name).write_text("{}")
+    runs = []
+
+    async def read_boards(store, **_):
+        runs.append(1)
+        if len(runs) == 1:
+            raise OSError("no network")
+        return {"ok": 3, "error": 2}  # two boards failed, the harvest did not
+
+    monkeypatch.setattr(places, "locate_boards", lambda store: {})
+    monkeypatch.setattr(harvest, "harvest", read_boards)
+
+    def run():
+        return update.run_update(tmp_path, lambda line: None, documents_limit=0, ocr_limit=0,
+                                 embedder=HashEmbedder(), harvest_every=timedelta(hours=12))
+
+    assert run()["failed"] == ["harvest"]
+    assert run()["failed"] == []
+    assert "skipped" in run()["harvest"]
+    assert len(runs) == 2
+
+
 def test_lexical_only_mode_needs_no_model(service, tmp_path, monkeypatch):
     from uredni_desky.update import build_index
 

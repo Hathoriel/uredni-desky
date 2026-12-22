@@ -187,3 +187,126 @@ async def test_unchanged_feed_is_not_downloaded_again(tmp_path):
     row = store.db.execute("SELECT last_status, etag FROM boards").fetchone()
     assert tuple(row) == ("ok", '"v1"')
     assert store.db.execute("SELECT COUNT(*) FROM notices WHERE removed_at IS NULL").fetchone()[0] == 1
+
+
+async def test_harvest_in_several_processes_gives_the_same_store(tmp_path):
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler
+    from socketserver import TCPServer  # HTTPServer would look up the host name (slow)
+
+    from uredni_desky.harvest import harvest
+
+    class Site(BaseHTTPRequestHandler):
+        def do_GET(self):
+            n = int(self.path.strip("/"))
+            self.send_response(404 if n == 3 else 200)
+            self.end_headers()
+            self.wfile.write(json.dumps(feed(notice(n)), ensure_ascii=False).encode())
+
+        def log_message(self, *args):
+            pass
+
+    sites = [TCPServer(("127.0.0.1", 0), Site) for _ in range(6)]  # by port: several shards
+    for site in sites:
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+    boards = [{"id": f"b{n}", "feed_url": f"http://127.0.0.1:{s.server_address[1]}/{n}"}
+              for n, s in enumerate(sites)]
+    totals, rows = [], []
+    for processes in (1, 3):
+        store = Store(tmp_path / f"{processes}.sqlite")
+        store.upsert_boards(boards)
+        totals.append(await harvest(store, processes=processes))
+        rows.append([tuple(r) for r in store.db.execute(
+            "SELECT board_id, title FROM notices ORDER BY 1")])
+    for site in sites:
+        site.shutdown()
+    assert totals[0] == totals[1] and totals[0]["ok"] == 5 and totals[0]["http_404"] == 1
+    assert rows[0] == rows[1] and len(rows[0]) == 5
+
+
+async def test_harvest_is_gentle_to_a_shared_server_and_tries_silent_boards_again(
+        tmp_path, monkeypatch):
+    import asyncio
+
+    import httpx
+
+    from uredni_desky import harvest
+
+    async def one_server(urls):
+        return {f"obec{n}.cz": "192.0.2.0/24" for n in range(8)}
+
+    active, peak, calls = 0, 0, {}
+
+    async def fetch(http, url, etag, last_modified):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+        calls[url] = calls.get(url, 0) + 1
+        if "obec1.cz" in url and calls[url] == 1 or "obec2.cz" in url:
+            raise httpx.ConnectTimeout("")
+        return "ok", parse_board(feed(notice(1))), None, (None, None)
+
+    monkeypatch.setattr(harvest, "servers_of", one_server)
+    monkeypatch.setattr(harvest, "fetch_board", fetch)
+    monkeypatch.setattr(harvest, "RETRY_AFTER", (0, 0))
+    store = Store(tmp_path / "t.sqlite")
+    store.upsert_boards([{"id": f"b{n}", "feed_url": f"https://obec{n}.cz/ud"} for n in range(8)])
+    totals = await harvest.harvest(store)
+    assert peak == harvest.PER_SERVER
+    assert totals["ok"] == 7 and totals["error"] == 1
+    assert calls["https://obec2.cz/ud"] == 3  # two more rounds, not forever
+
+
+async def test_harvest_leaves_a_dead_server_alone(tmp_path, monkeypatch):
+    import httpx
+
+    from uredni_desky import harvest
+
+    async def one_server(urls):
+        return {f"obec{n}.cz": "192.0.2.0/24" for n in range(100)}
+
+    calls = []
+
+    async def fetch(http, url, etag, last_modified):
+        calls.append(url)
+        raise httpx.ConnectTimeout("")
+
+    monkeypatch.setattr(harvest, "servers_of", one_server)
+    monkeypatch.setattr(harvest, "fetch_board", fetch)
+    monkeypatch.setattr(harvest, "RETRY_AFTER", (0, 0))
+    store = Store(tmp_path / "t.sqlite")
+    store.upsert_boards([{"id": f"b{n}", "feed_url": f"https://obec{n}.cz/ud"} for n in range(100)])
+    assert (await harvest.harvest(store))["error"] == 100
+    assert len(calls) <= 3 * (harvest.GIVE_UP_AFTER + harvest.PER_SERVER)
+
+
+async def test_requests_to_one_server_are_spaced_out(monkeypatch):
+    import time
+
+    import httpx
+
+    from uredni_desky import http
+
+    monkeypatch.setattr(http, "SERVER_INTERVAL", 0.05)
+    pace = http.Pace({"a.cz": "net", "b.cz": "net"})
+    started = time.perf_counter()
+    for host in ("a.cz", "b.cz", "a.cz"):
+        await pace(httpx.Request("GET", f"https://{host}/"))
+    assert time.perf_counter() - started >= 0.09  # the third waited for two intervals
+    started = time.perf_counter()
+    await pace(httpx.Request("GET", "https://elsewhere.cz/"))
+    assert time.perf_counter() - started < 0.04
+
+
+def test_only_a_silent_server_is_worth_another_try():
+    import httpx
+
+    from uredni_desky.http import no_answer
+
+    assert no_answer(httpx.ConnectTimeout(""))
+    assert no_answer(httpx.ConnectError("All connection attempts failed"))
+    assert not no_answer(httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate"))
+    assert not no_answer(httpx.ConnectError("[Errno -2] Name or service not known"))
