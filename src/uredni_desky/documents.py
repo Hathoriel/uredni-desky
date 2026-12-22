@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .http import client, no_answer, servers_of
+from .http import client, no_answer, servers_of, sync_client
 from .store import Store
 
 MAX_BYTES = 40_000_000
@@ -354,8 +354,9 @@ def carry_transient(previous_error: str | None, error: str, today: date | None =
 
 def permanent_failure(error: str | None) -> bool:
     """Whether a failed document's error means another try cannot help: the server answered
-    that the file is missing or refused (HTTP 404, 403...), not that it was busy or down."""
-    m = re.match(r"HTTP (\d{3})\b", error or "")
+    that the file is missing or refused (HTTP 404, 403...), not that it was busy or down.
+    Older rows carry the exception name first ("_Fail: HTTP 404")."""
+    m = re.match(r"(?:_Fail: )?HTTP (\d{3})\b", error or "")
     return bool(m) and int(m.group(1)) not in TRANSIENT_HTTP
 
 
@@ -373,19 +374,10 @@ def read_now(url: str, name: str | None, ocr_max_pages: int = 3) -> Extracted:
     Short timeouts, a smaller size cap and OCR of the first pages only, so one call stays
     within seconds; the scheduled run still reads everything in full.
     """
-    import ssl
-
-    import truststore
-
-    from .sources import USER_AGENT
-
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "doc"
         try:
-            with httpx.Client(follow_redirects=True, timeout=READ_NOW_TIMEOUT,
-                              headers={"user-agent": USER_AGENT},
-                              verify=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)) as http, \
-                    http.stream("GET", url) as r:
+            with sync_client(READ_NOW_TIMEOUT) as http, http.stream("GET", url) as r:
                 if r.status_code >= 400:
                     return Extracted("failed", error=http_error(r, url))
                 size = 0

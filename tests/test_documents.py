@@ -1,17 +1,23 @@
+import ipaddress
+import ssl
+import threading
 import zipfile
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import pytest
 import respx
 
 from uredni_desky import documents
+from uredni_desky import http as uredni_http
 from uredni_desky.documents import (
     carry_transient,
     extract,
     http_error,
     looks_like_text,
     process_documents,
+    read_now,
     sniff_suffix,
 )
 from uredni_desky.ofn import parse_board
@@ -167,3 +173,121 @@ async def test_a_silent_server_is_left_alone_and_its_documents_wait(tmp_path, mo
     # the next run tries them again, a later batch of the same run does not
     assert len(store.pending_documents()) == waiting
     assert store.pending_documents(not_tried_since="2026-01-01T00:00:00+00:00") == []
+
+
+ISSUERS_URL = "http://ca.example.cz/intermediate.cer"
+
+
+def _certificates():
+    """A root, an intermediate and a server certificate for 127.0.0.1 that names the
+    intermediate's CA Issuers address."""
+    x509 = pytest.importorskip("cryptography.x509")
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import AuthorityInformationAccessOID, NameOID
+
+    now = datetime.now(UTC)
+
+    def make(name, key, issuer, signer, *, ca, extensions=()):
+        b = (x509.CertificateBuilder()
+             .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)]))
+             .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, issuer)]))
+             .public_key(key.public_key()).serial_number(x509.random_serial_number())
+             .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=30))
+             .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True))
+        for ext in extensions:
+            b = b.add_extension(ext, critical=False)
+        return b.sign(signer, hashes.SHA256())
+
+    keys = [ec.generate_private_key(ec.SECP256R1()) for _ in range(3)]
+    root = make("Test Root", keys[0], "Test Root", keys[0], ca=True)
+    intermediate = make("Test Intermediate", keys[1], "Test Root", keys[0], ca=True)
+    leaf = make("127.0.0.1", keys[2], "Test Intermediate", keys[1], ca=False, extensions=[
+        x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),
+        x509.AuthorityInformationAccess([x509.AccessDescription(
+            AuthorityInformationAccessOID.CA_ISSUERS, x509.UniformResourceIdentifier(ISSUERS_URL))]),
+    ])
+    der = serialization.Encoding.DER
+    key_pem = keys[2].private_bytes(serialization.Encoding.PEM,
+                                    serialization.PrivateFormat.PKCS8,
+                                    serialization.NoEncryption())
+    return (root.public_bytes(der), intermediate.public_bytes(der),
+            leaf.public_bytes(serialization.Encoding.PEM), key_pem)
+
+
+@pytest.fixture
+def incomplete_chain_server(tmp_path, monkeypatch):
+    """An HTTPS server that sends only its own certificate, no intermediate."""
+    root, intermediate, leaf_pem, key_pem = _certificates()
+    (tmp_path / "leaf.pem").write_bytes(leaf_pem)
+    (tmp_path / "key.pem").write_bytes(key_pem)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = "Oznámení o prodeji pozemku".encode()
+            self.send_response(200)
+            self.send_header("content-type", "text/plain; charset=utf-8")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.handle_error = lambda *a: None
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(tmp_path / "leaf.pem", tmp_path / "key.pem")
+    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    downloads = []
+
+    def download(url):
+        downloads.append(url)
+        return intermediate
+
+    def trusting(*roots):
+        def system_context():
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            for der in roots:
+                ctx.load_verify_locations(cadata=der)
+            return ctx
+        monkeypatch.setattr(uredni_http, "_system_context", system_context, raising=False)
+        monkeypatch.setattr(uredni_http, "_context", None, raising=False)
+        monkeypatch.setattr(uredni_http, "_issuers", {}, raising=False)
+
+    monkeypatch.setattr(uredni_http, "_download", download, raising=False)
+    trusting(root)
+    try:
+        yield (f"https://127.0.0.1:{server.server_address[1]}/oznameni.txt", downloads,
+               lambda: trusting(root), lambda: trusting())
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+async def test_missing_intermediate_is_fetched_from_ca_issuers(incomplete_chain_server):
+    url, downloads, restart, _ = incomplete_chain_server
+    result = read_now(url, "oznameni.txt")
+    assert (result.status, result.text) == ("text", "Oznámení o prodeji pozemku")
+    assert downloads == [ISSUERS_URL]
+    # kept in memory: the next document does not fetch it again
+    assert read_now(url, "oznameni.txt").status == "text"
+    assert downloads == [ISSUERS_URL]
+
+    restart()  # nothing fetched yet, now through the client the boards are harvested with
+    async with uredni_http.client() as http:
+        r = await http.get(url)
+    assert r.text == "Oznámení o prodeji pozemku"
+    assert downloads == [ISSUERS_URL, ISSUERS_URL]
+
+
+def test_fetched_intermediate_still_needs_a_system_root(incomplete_chain_server):
+    url, downloads, _, without_root = incomplete_chain_server
+    without_root()  # the intermediate's root is not among the system roots
+    result = read_now(url, "oznameni.txt")
+    assert result.status == "failed"
+    assert "CERTIFICATE_VERIFY_FAILED" in result.error
+    assert downloads == [ISSUERS_URL]

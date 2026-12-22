@@ -542,6 +542,30 @@ def test_get_notice_tries_a_failed_document_again_unless_it_is_gone(service, mon
                                     (doc,)).fetchone()[0] == "text"
 
 
+def test_get_notice_reads_old_style_failure_errors(service, monkeypatch):
+    from uredni_desky import documents
+    from uredni_desky.documents import Extracted
+
+    monkeypatch.setenv("UREDNI_DESKY_READ_NOW", "1")
+    calls = []
+    monkeypatch.setattr(documents, "read_now",
+                        lambda url, name, pages: calls.append(url) or Extracted("failed", error="HTTP 503"))
+    nid, doc = _pending_notice(service, "Záměr prodeje pozemku")
+
+    def fail(error):
+        with service.store.db:
+            service.store.db.execute("UPDATE documents SET status='failed', error=? WHERE id=?",
+                                     (error, doc))
+
+    fail("_Fail: HTTP 404")
+    assert service.notice(nid).document_texts[0]["status"] == "failed"
+    assert not calls  # an old row for a missing file is not fetched again
+    for transient in ("_Fail: HTTP 503", "_Fail: HTTP 408"):
+        fail(transient)
+        service.notice(nid)
+    assert len(calls) == 2
+
+
 def test_unread_document_points_to_get_notice(service, monkeypatch):
     nid, doc = _pending_notice(service, "Záměr prodeje pozemku")
 
